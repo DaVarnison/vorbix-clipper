@@ -8,7 +8,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import db
-from engine import analyze, broll, chat, gpu, ingest, llm, plans, reframe, render, transcribe
+from engine import analyze, broll, chat, gpu, ingest, llm, notify, plans, reframe, render, transcribe
 
 STAGES = [("download", "Uploading video"), ("prepare", "Preparing video"), ("transcribe", "Transcribing"),
           ("analyze", "Finding the best moments"), ("score", "Scoring virality"),
@@ -32,6 +32,11 @@ def _set(pid, stage=None, progress=None, **kw):
         kw["progress"] = round(progress, 3)
     kw["updated_at"] = time.time()
     db.update("projects", pid, **kw)
+
+
+def _ptitle(pid):
+    r = db.q1("SELECT title FROM projects WHERE id=?", (pid,))
+    return (r and r["title"]) or f"Video {pid}"
 
 
 def process(pid):
@@ -96,7 +101,7 @@ def process(pid):
         prompt = opts.get("prompt", "")
         trends = [t.strip().lower() for t in (db.get_setting("trends") or "").split(",") if t.strip()] or None
         clips, ai = [], "heuristic"
-        if llm.engine_name():
+        if llm.reads_full_transcript():
             try:
                 clips = analyze.llm_clips(words, info["duration"], length, opts.get("max_clips"), tf, prompt,
                                           opts.get("genre", ""), trends)
@@ -115,6 +120,15 @@ def process(pid):
         if not clips:
             raise RuntimeError("Couldn't find any complete moments in the requested clip length. "
                                "Try a shorter clip length.")
+        if llm.engine_name() == "ollama" and ai == "heuristic":
+            # local AI: grade the picks and write their copy (llm.py explains why it doesn't pick)
+            _set(pid, "score", 0.62)
+            try:
+                if analyze.llm_grade(clips, words, opts.get("genre", ""), prompt,
+                                     lambda f: _set(pid, progress=0.62 + 0.08 * f)):
+                    ai = "ollama:" + llm.ollama_model()
+            except Exception:
+                traceback.print_exc()  # Ollama not running or model missing: keep the heuristic's clips
         _set(pid, "score", 0.7, ai_engine=ai)
 
         _set(pid, "reframe", 0.72)
@@ -153,9 +167,15 @@ def process(pid):
             os.remove(wav)
         except OSError:
             pass
+        best = clips[0]
+        n = f"{len(clips)} clip{'s' if len(clips) != 1 else ''}"
+        notify.send(f"{n} ready", f"{_ptitle(pid)}: {n} {'are' if len(clips) != 1 else 'is'} ready. "
+                    f"Top clip ({best['score']}): {best['title']}")
     except Exception as e:
         traceback.print_exc()
         _set(pid, status="failed", error=str(e)[:1500])
+        notify.send("Processing failed", f"{_ptitle(pid)} couldn't be processed: {str(e)[:300]}",
+                    failure=True)
 
 
 # ---------------------------------------------------------------- save space

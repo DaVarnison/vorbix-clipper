@@ -12,7 +12,10 @@ datas = [(os.path.join(ROOT, "static"), "static"), (os.path.join(ROOT, "fonts"),
 datas += collect_data_files("faster_whisper")          # Silero VAD model
 datas += collect_data_files("cv2", includes=["data/*.xml"])  # Haar face cascades
 datas += collect_data_files("skimage", includes=["data/*.xml"])
-hidden = collect_submodules("engine") + collect_submodules("yt_dlp.extractor") + ["sklearn.utils._typedefs"]
+# apprise finds its plugins by listing its own folder, so the .py files must exist on disk too
+datas += collect_data_files("apprise", include_py_files=True)
+hidden = (collect_submodules("engine") + collect_submodules("yt_dlp.extractor") + collect_submodules("apprise")
+          + ["sklearn.utils._typedefs"])
 
 a = Analysis(
     [os.path.join(ROOT, "desktop_entry.py")],

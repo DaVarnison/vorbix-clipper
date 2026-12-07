@@ -1,13 +1,42 @@
 """Optional language-model calls for clip picking, scoring and copywriting.
-Uses ANTHROPIC_API_KEY (Claude) or OPENAI_API_KEY. Without either, the heuristic engine in analyze.py runs."""
+
+Engines, in order of preference:
+  ollama - a local model through Ollama (https://ollama.com), free, chosen in Settings. Local models have small
+           context windows, so they don't read the whole transcript: the heuristic engine in analyze.py picks the
+           clips and the model grades each one and writes its copy (see analyze.llm_grade).
+  claude - ANTHROPIC_API_KEY; reads the whole transcript and proposes the clips.
+  openai - OPENAI_API_KEY; same as claude.
+Without any of them, the heuristic engine runs on its own."""
 import json
 import os
 import re
+import threading
 
 import requests
 
+import db
+
+OLLAMA_DEFAULT_MODEL = "qwen2.5:3b"
+# Suggested in Settings: small enough for 4-8 GB graphics cards. Any model Ollama has works.
+OLLAMA_SUGGESTED = [
+    ("qwen2.5:3b", "Qwen 2.5 3B", "1.9 GB, fast, fits 4 GB+ graphics cards"),
+    ("llama3.2:3b", "Llama 3.2 3B", "2.0 GB, fast"),
+    ("qwen2.5:7b", "Qwen 2.5 7B", "4.7 GB, better copy, needs 8 GB+ graphics memory to be quick"),
+]
+
+
+def ollama_url():
+    return (os.environ.get("VORBIX_OLLAMA_URL") or db.get_setting("ollama_url") or "http://localhost:11434").rstrip("/")
+
+
+def ollama_model():
+    """The model picked in Settings, or '' when local AI is off."""
+    return (db.get_setting("ollama_model") or "").strip()
+
 
 def engine_name():
+    if ollama_model():
+        return "ollama"
     if os.environ.get("ANTHROPIC_API_KEY"):
         return "claude"
     if os.environ.get("OPENAI_API_KEY") and os.environ.get("VORBIX_USE_OPENAI_LLM", "1") == "1":
@@ -15,9 +44,23 @@ def engine_name():
     return None
 
 
+def reads_full_transcript():
+    """Claude and OpenAI pick clips from the whole transcript; a local model only grades the heuristic's picks."""
+    return engine_name() in ("claude", "openai")
+
+
 def complete_json(system, user, max_tokens=4000):
     eng = engine_name()
-    if eng == "claude":
+    if eng == "ollama":
+        r = requests.post(f"{ollama_url()}/api/chat", timeout=300, json={
+            "model": ollama_model(), "stream": False, "format": "json", "keep_alive": "10m",
+            "options": {"temperature": 0.4, "num_ctx": 4096, "num_predict": max_tokens},
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]})
+        if r.status_code == 404:
+            raise RuntimeError(f"Ollama doesn't have the model {ollama_model()!r}. Download it in Settings.")
+        r.raise_for_status()
+        text = r.json()["message"]["content"]
+    elif eng == "claude":
         r = requests.post("https://api.anthropic.com/v1/messages", timeout=240, headers={
             "x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01",
             "content-type": "application/json"}, json={
@@ -61,6 +104,83 @@ Return {{"clips":[{{"start_idx":int,"end_idx":int,"hook":int,"flow":int,"value":
     return complete_json(CLIP_SYSTEM, user, max_tokens=6000).get("clips", [])
 
 
+GRADE_SYSTEM = """You are a short-form video producer grading one clip cut from a longer video or livestream, to be
+posted as a vertical video on TikTok, YouTube Shorts and Instagram Reels. You only see its transcript.
+Grade 0-99, using the whole range (50 is an average clip, 80+ is rare):
+  hook: do the first words make a scroller stop?
+  value: is it funny, surprising, emotional, useful or a good story on its own, without the rest of the video?
+  trend: does it touch something people talk about online right now?
+Reply with JSON only."""
+
+
+def grade_clip(transcript, genre="", user_prompt=""):
+    user = f"""Clip transcript:
+\"\"\"{transcript}\"\"\"
+{('Genre: ' + genre + '.') if genre else ''}{(' The creator is looking for: ' + user_prompt) if user_prompt else ''}
+
+Return {{"hook":int,"value":int,"trend":int,"title":"catchy title under 70 chars, no quotes",
+"description":"1-2 sentence post caption","hashtags":["#tag", 5 of them],"reason":"one short line on why it works or doesn't"}}"""
+    return complete_json(GRADE_SYSTEM, user, max_tokens=400)
+
+
 def rewrite_copy(text, kind):
     user = f"Clip transcript:\n{text}\n\nWrite a {kind}. Return {{\"title\":..., \"description\":..., \"hashtags\":[...]}}"
     return complete_json("You write scroll-stopping social copy for short videos. JSON only.", user, 800)
+
+
+# ------------------------------------------------------------------ Ollama management (Settings page)
+_pull = {"state": "idle", "model": None, "progress": 0.0, "error": None}
+
+
+def ollama_status():
+    """Is Ollama running here, which models it has, and the state of a download started from Settings."""
+    out = {"url": ollama_url(), "model": ollama_model(), "running": False, "models": [],
+           "suggested": [{"name": n, "label": l, "note": d} for n, l, d in OLLAMA_SUGGESTED], "pull": dict(_pull)}
+    try:
+        r = requests.get(f"{ollama_url()}/api/tags", timeout=2)
+        r.raise_for_status()
+        out["running"] = True
+        out["models"] = sorted(m["name"] for m in r.json().get("models", []))
+    except Exception:
+        pass
+    return out
+
+
+def has_model(models, name):
+    """Ollama lists 'llama3.2:latest' for a pull of 'llama3.2'."""
+    return name in models or (":" not in name and f"{name}:latest" in models)
+
+
+def pull_model(name):
+    """Download a model through Ollama in the background, then select it; progress shows in
+    ollama_status()['pull']."""
+    if _pull["state"] == "downloading":
+        return dict(_pull)
+    _pull.update(state="downloading", model=name, progress=0.0, error=None)
+
+    def run():
+        try:
+            with requests.post(f"{ollama_url()}/api/pull", json={"model": name, "stream": True},
+                               stream=True, timeout=(5, 600)) as r:
+                r.raise_for_status()
+                done = {}
+                for line in r.iter_lines(chunk_size=None):  # as it arrives, so the bar moves smoothly
+                    if not line:
+                        continue
+                    ev = json.loads(line)
+                    if ev.get("error"):
+                        raise RuntimeError(ev["error"])
+                    if ev.get("total"):
+                        done[ev.get("digest")] = (ev.get("completed", 0), ev["total"])
+                        got = sum(c for c, _ in done.values())
+                        tot = sum(t for _, t in done.values())
+                        _pull["progress"] = got / tot if tot else 0.0
+                    if ev.get("status") == "success":
+                        break
+            db.set_setting("ollama_model", name)  # downloaded from Settings to be used: switch to it
+            _pull.update(state="done", progress=1.0)
+        except Exception as e:
+            _pull.update(state="failed", error=str(e)[:300])
+
+    threading.Thread(target=run, daemon=True).start()
+    return dict(_pull)

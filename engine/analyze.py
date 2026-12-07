@@ -681,6 +681,54 @@ def llm_clips(words, duration, length_key="auto", max_clips=None, timeframe=None
     return out
 
 
+def llm_grade(clips, words, genre="", prompt="", progress_cb=None):
+    """Local-model pass over the heuristic's picks (see llm.py): the model grades each clip's hook, value and
+    trend from its transcript and writes the title, caption and hashtags. Grades are averaged with the
+    heuristic's, which also hear the audio and see chat, so neither decides alone; flow stays measured.
+    Clips the model fails on keep their heuristic values. Raises if the model can't be reached at all."""
+    import requests
+    from engine import llm
+    graded = 0
+    for k, c in enumerate(clips):
+        ws = [w["w"] for w in words if w["s"] >= c["start"] - 0.01 and w["e"] <= c["end"] + 0.01]
+        if len(ws) > 420:  # keep the prompt inside a small context window: the opening matters most
+            ws = ws[:340] + ["..."] + ws[-60:]
+        try:
+            g = llm.grade_clip(" ".join(ws), genre, prompt)
+        except (requests.RequestException, RuntimeError):
+            if not graded:
+                raise  # Ollama isn't running or lacks the model: let the caller fall back
+            continue
+        except Exception:
+            continue  # one unreadable reply: keep this clip's heuristic values
+        graded += 1
+        br = dict(c["breakdown"])
+        for key in ("hook", "value", "trend"):
+            try:
+                br[key] = _clamp((br[key] + float(g[key])) / 2)
+            except (KeyError, TypeError, ValueError):
+                pass
+        c["breakdown"] = br
+        c["score"] = _virality(br)
+        title = str(g.get("title") or "").strip().strip('"')
+        if title:
+            c["title"] = title[:90]
+        if str(g.get("description") or "").strip():
+            c["description"] = str(g["description"]).strip()
+        tags = [str(t).strip() for t in (g.get("hashtags") or []) if str(t).strip()]
+        if tags:
+            c["hashtags"] = [t if t.startswith("#") else "#" + t.replace(" ", "") for t in tags][:6]
+        why = str(g.get("reason") or "").strip()
+        if why:
+            # keep the heuristic's evidence (chat spikes, laughter) and add the model's read
+            lead = c["reason"].split(". ")[0] + ". " if c["reason"].startswith(("Chat spiked", "There's real")) else ""
+            c["reason"] = lead + why[0].upper() + why[1:]
+        if progress_cb:
+            progress_cb((k + 1) / len(clips))
+    clips.sort(key=lambda c: -c["score"])
+    return graded
+
+
 def keyword_flags(words, i0, i1, kws):
     """Indices of words to highlight in captions: clip keywords, numbers, and strong hook words."""
     k = set(kws)

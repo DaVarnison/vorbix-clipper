@@ -667,6 +667,13 @@ async function settingsPage() {
       <div class="small mt">${META.space_saved > 0 ? `Saved so far: <b>${(META.space_saved / 1e9).toFixed(1)} GB</b>` : ""}</div></div>
     <div class="card mb"><h3>Video encoding</h3><div class="small">${META.gpu_encode ? `Using your ${esc(META.gpu_encode)}: faster previews and exports.` : "Using the CPU (no NVIDIA, AMD or Intel GPU encoder found). Everything works, just slower."}</div>
       <div id="gpk" class="mt"></div></div>
+    <div class="card mb"><h3>Local AI</h3><div class="muted small mb">A free AI model running on this computer through <a href="https://ollama.com" target="_blank" rel="noopener">Ollama</a> grades every clip and writes its title, caption and hashtags. Nothing leaves your computer and there's no API key.</div>
+      <div id="olc"><div class="small muted">Checking for Ollama…</div></div></div>
+    <div class="card mb"><h3>Notifications</h3><div class="muted small mb">Get a message when a video's clips are ready. One link per line: a Discord channel webhook, an <a href="https://ntfy.sh" target="_blank" rel="noopener">ntfy</a> topic for your phone, Telegram, or <a href="https://github.com/caronc/apprise/wiki" target="_blank" rel="noopener">90+ other services</a>. Links stay on this computer.</div>
+      <textarea id="nfu" rows="2" style="width:100%" placeholder="https://discord.com/api/webhooks/…&#10;ntfy://vorbix-${Math.random().toString(36).slice(2, 12)}"></textarea>
+      <div class="small muted mt">For ntfy, anyone who knows the topic name can read it, so use a random one like the example above and subscribe to it in the ntfy app.</div>
+      <label class="row small mt"><input type="checkbox" id="nff"> Also tell me when a video fails</label>
+      <div class="row mt"><button class="btn primary" id="nfs">Save</button><button class="btn" id="nft">Send test</button></div></div>
     <div class="card"><h3>Engines</h3><table class="cmp">
       <tr><td>Speech recognition</td><td>${esc(META.asr_backends.join(", "))}</td></tr>
       <tr><td>Clip selection AI</td><td>${esc(META.ai_engine)}</td></tr>
@@ -689,6 +696,53 @@ async function settingsPage() {
     $("#gpkb").onclick = async () => { try { await api("/api/gpu-pack", { method: "POST" }); gpk(); } catch (e) { toast(e.message, true); } };
   };
   gpk();
+  let pulling = false;
+  const olc = async () => {
+    const el = $("#olc"); if (!el) return;
+    const s = await api("/api/ollama");
+    const has = (n) => s.models.includes(n) || (!n.includes(":") && s.models.includes(n + ":latest"));
+    if (s.pull.state === "downloading") {
+      pulling = true;
+      el.innerHTML = `<div class="small mb">Downloading ${esc(s.pull.model)}… ${Math.round(s.pull.progress * 100)}%</div><div class="prog"><i style="width:${s.pull.progress * 100}%"></i></div>`;
+      timers.push(setTimeout(olc, 1500)); return;
+    }
+    if (pulling && s.pull.state === "done") { META = await api("/api/meta"); toast(`Local AI is on: ${s.pull.model}`); }
+    pulling = false;
+    if (!s.running) {
+      el.innerHTML = `<div class="small mb">${s.model ? `Set to <b>${esc(s.model)}</b>, but ` : ""}Ollama isn't running on this computer. Install it free from <a href="https://ollama.com/download" target="_blank" rel="noopener">ollama.com</a>, open it, then check again.${s.model ? " Until then, clips use the built-in engine." : ""}</div>
+        <div class="row"><button class="btn" id="olr">Check again</button>${s.model ? `<button class="btn" id="olx">Turn off</button>` : ""}</div>`;
+    } else {
+      const sugg = s.suggested.filter((m) => !has(m.name));
+      el.innerHTML = `${s.pull.state === "failed" ? `<div class="small mb" style="color:#fca5a5">Download failed: ${esc(s.pull.error || "")}</div>` : ""}
+        <div class="row"><select id="olm" style="flex:1">
+          <option value="">Off: use the built-in engine</option>
+          ${s.models.length ? `<optgroup label="On this computer">${s.models.map((m) => `<option value="${esc(m)}" ${m === s.model ? "selected" : ""}>${esc(m)}</option>`).join("")}</optgroup>` : ""}
+          ${sugg.length ? `<optgroup label="Download">${sugg.map((m) => `<option value="${esc(m.name)}" ${m.name === s.model ? "selected" : ""}>${esc(m.label)} (${esc(m.note)})</option>`).join("")}</optgroup>` : ""}
+        </select><button class="btn primary" id="olu">Save</button></div>
+        <div class="small muted mt">${s.model ? (has(s.model) ? `On: <b>${esc(s.model)}</b>. Takes about 5 seconds per clip on a graphics card.` : `<b>${esc(s.model)}</b> isn't downloaded yet, so clips use the built-in engine.`) : "Off."}</div>`;
+      el.querySelector("#olu").onclick = async () => {
+        const m = el.querySelector("#olm").value;
+        try {
+          if (m && !has(m)) { await api("/api/ollama/pull", { method: "POST", json: { model: m } }); return olc(); }
+          await api("/api/settings", { method: "POST", json: { ollama_model: m } });
+          META = await api("/api/meta"); toast(m ? `Local AI is on: ${m}` : "Local AI is off"); olc();
+        } catch (e) { toast(e.message, true); }
+      };
+    }
+    if (el.querySelector("#olr")) el.querySelector("#olr").onclick = olc;
+    if (el.querySelector("#olx")) el.querySelector("#olx").onclick = async () => { await api("/api/settings", { method: "POST", json: { ollama_model: "" } }); META = await api("/api/meta"); olc(); };
+  };
+  olc();
+  api("/api/notify").then((n) => { $("#nfu").value = n.urls; $("#nff").checked = n.failures; });
+  $("#nfs").onclick = async () => {
+    try { await api("/api/settings", { method: "POST", json: { notify_urls: $("#nfu").value, notify_failures: $("#nff").checked } }); toast("Saved"); }
+    catch (e) { toast(e.message, true); }
+  };
+  $("#nft").onclick = async () => {
+    const b = $("#nft"); b.disabled = true;
+    try { const r = await api("/api/notify/test", { method: "POST", json: { urls: $("#nfu").value } }); toast(r.message); }
+    catch (e) { toast(e.message, true); } finally { b.disabled = false; }
+  };
   $("#ss").onchange = async (e) => { await api("/api/settings", { method: "POST", json: { save_space: e.target.checked } }); META = await api("/api/meta"); toast(e.target.checked ? "Save space is on" : "Save space is off: full videos are kept"); };
   $("#ts").onclick = async () => { await api("/api/settings", { method: "POST", json: { trends: $("#tr").value } }); META = await api("/api/meta"); toast("Saved"); };
 }

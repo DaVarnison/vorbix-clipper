@@ -57,12 +57,24 @@ NVIDIA's CUDA libraries (~2 GB) aren't in the installer: on an NVIDIA PC, Settin
   is kept (re-encoded, HEVC on a GPU), and the full download and preview are deleted. A 6-hour stream went from
   23 GB to 3 GB. Clips can still be edited and extended within that minute.
 
+## Local AI and notifications (Settings)
+
+- **Local AI (free, no key):** install [Ollama](https://ollama.com), then pick a model in Settings → Local AI
+  (the app downloads it; `qwen2.5:3b` fits a 4 GB graphics card). The built-in engine still finds the clips,
+  since it hears the audio and reads chat, and a small model can't read a 6-hour transcript at once. The model
+  then grades each clip's hook, value and trend from its transcript (averaged with the built-in grades) and writes
+  its title, caption and hashtags. About 5 seconds per clip on a GPU. If Ollama isn't running, clips use the
+  built-in engine. `VORBIX_OLLAMA_URL` points at Ollama on another machine.
+- **Notifications:** get a message when a video's clips are ready (or it fails) through
+  [Apprise](https://github.com/caronc/apprise): paste a Discord webhook, an `ntfy://<random-topic>` for the
+  [ntfy](https://ntfy.sh) phone app, Telegram (`tgram://…`) or any of its 90+ services in Settings → Notifications.
+
 ## Engines and keys (environment variables)
 
 | Feature | Default (no keys) | Better with |
 |---|---|---|
 | Transcription (word timestamps) | `faster-whisper` locally (model `small`, downloaded on first use) | `VORBIX_WHISPER_MODEL=medium` or `large-v3`, a GPU, `OPENAI_API_KEY`, or `DEEPGRAM_API_KEY` |
-| Clip picking + Virality Score | built-in heuristic engine | `ANTHROPIC_API_KEY` (Claude) or `OPENAI_API_KEY` |
+| Clip picking + Virality Score | built-in heuristic engine | a local Ollama model (Settings), `ANTHROPIC_API_KEY` (Claude) or `OPENAI_API_KEY` |
 | AI B-roll | generated keyword motion cards | `PEXELS_API_KEY` (free) for stock footage |
 | Colour emoji in exports | needs `fonts-noto-color-emoji` | |
 | Instagram posting | | `PUBLIC_BASE_URL` (Instagram fetches the video from a URL) |

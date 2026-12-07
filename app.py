@@ -12,7 +12,8 @@ from werkzeug.utils import secure_filename
 
 import db
 import worker
-from engine import (analyze, broll, captions, gpu, gpupack, ingest, llm, plans, reframe, render, social, transcribe)
+from engine import (analyze, broll, captions, gpu, gpupack, ingest, llm, notify, plans, reframe, render, social,
+                    transcribe)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=None)
@@ -54,7 +55,8 @@ def meta():
         "caption_styles": captions.CAPTION_STYLES, "default_brand": captions.DEFAULT_BRAND,
         "clip_lengths": list(analyze.CLIP_LENGTHS), "fillers": sorted(analyze.FILLERS),
         "emoji_map": analyze.EMOJI_MAP,
-        "asr_backends": transcribe.available_backends(), "ai_engine": llm.engine_name() or "heuristic",
+        "asr_backends": transcribe.available_backends(), "ai_engine": ("ollama: " + llm.ollama_model()) if llm.engine_name() == "ollama"
+        else (llm.engine_name() or "heuristic"),
         "platforms": social.PLATFORMS, "platform_fields": social.REQUIRED,
         "pexels": bool(os.environ.get("PEXELS_API_KEY")), "emoji_render": bool(render.emoji_font()),
         "public_base_url": PUBLIC_BASE_URL, "plan": plans.summary(),
@@ -101,7 +103,49 @@ def settings():
     if "save_space" in body:
         db.set_setting("save_space", "1" if body["save_space"] else "0")
         PIPE.wake.set()
+    if "ollama_model" in body:
+        db.set_setting("ollama_model", (body["ollama_model"] or "").strip())
+    if "notify_urls" in body:
+        lines = [u.strip() for u in (body["notify_urls"] or "").splitlines() if u.strip()]
+        bad = notify.check([u for u in lines if not u.startswith("#")])
+        if bad:
+            return err("Not a notification URL Apprise understands: " + ", ".join(bad))
+        db.set_setting("notify_urls", "\n".join(lines))
+    if "notify_failures" in body:
+        db.set_setting("notify_failures", "1" if body["notify_failures"] else "0")
     return J({"ok": True})
+
+
+@app.get("/api/ollama")
+def ollama_status():
+    return J(llm.ollama_status())
+
+
+@app.post("/api/ollama/pull")
+def ollama_pull():
+    name = ((request.json or {}).get("model") or "").strip()
+    if not re.fullmatch(r"[\w.\-/]+(:[\w.\-]+)?", name):
+        return err("Enter a model name like qwen2.5:3b")
+    if not llm.ollama_status()["running"]:
+        return err("Ollama isn't running. Install it from ollama.com and start it, then try again.")
+    return J(llm.pull_model(name))
+
+
+@app.get("/api/notify")
+def notify_settings():
+    return J({"urls": "\n".join(notify.urls()), "failures": notify.on_failure(),
+              "examples": [{"name": n, "url": u} for n, u in notify.EXAMPLES]})
+
+
+@app.post("/api/notify/test")
+def notify_test():
+    body = request.json or {}
+    targets = None
+    if "urls" in body:
+        targets = [u.strip() for u in (body["urls"] or "").splitlines() if u.strip() and not u.strip().startswith("#")]
+    ok, msg = notify.send_now("test", "Notifications work. You'll get a message like this when clips are ready.",
+                              targets)
+    return J({"ok": ok, "message": msg}) if ok else err(msg)
 
 
 # ------------------------------------------------------------------ projects
