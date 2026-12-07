@@ -19,7 +19,7 @@ jobs:
         include:
           - os: windows-latest
             bundle: nsis
-          - os: macos-14   # Apple Silicon
+          - os: macos-latest   # Apple Silicon
             bundle: dmg
     runs-on: ${{ matrix.os }}
     steps:
