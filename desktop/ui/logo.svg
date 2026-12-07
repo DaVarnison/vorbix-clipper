@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Vorbix Clipper: a play button cut in half by scissors -->
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8b7bff"/>
+      <stop offset="1" stop-color="#4ea3ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#g)"/>
+  <!-- the play triangle, cut along its middle; the halves pull apart -->
+  <polygon points="27,15.5 52,30 27,30" fill="#fff" transform="translate(0.5,-1.6) rotate(-3 27 30)"/>
+  <polygon points="27,34 52,34 27,48.5" fill="#fff" transform="translate(0.5,1.6) rotate(3 27 34)"/>
+  <!-- scissors biting into the cut from the left -->
+  <g fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round">
+    <circle cx="10.5" cy="22.5" r="4.6"/>
+    <circle cx="10.5" cy="41.5" r="4.6"/>
+    <line x1="13.8" y1="25.8" x2="30" y2="36.5"/>
+    <line x1="13.8" y1="38.2" x2="30" y2="27.5"/>
+  </g>
+  <circle cx="21.2" cy="32" r="1.6" fill="#7b8dff"/>
+</svg>

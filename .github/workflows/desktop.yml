@@ -1,0 +1,93 @@
+# Builds the desktop app for Windows (NSIS installer) and macOS (Apple Silicon .dmg).
+# Runs on demand (Actions tab > "Desktop app" > Run workflow) and on version tags like v0.1.0,
+# which also publish the files as a GitHub Release.
+name: Desktop app
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundle: nsis
+          - os: macos-14   # Apple Silicon
+            bundle: dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt "pyinstaller>=6.10"
+
+      - name: Package the engine (PyInstaller)
+        run: python -m PyInstaller desktop/vorbix-engine.spec --noconfirm --distpath dist --workpath work
+
+      - name: Stage the engine
+        shell: bash
+        run: |
+          mkdir -p desktop/build/ffmpeg
+          mv dist/vorbix-engine desktop/build/engine
+
+      - name: ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ff.zip
+          Expand-Archive ff.zip ff
+          $bin = Get-ChildItem ff -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe"), (Join-Path $bin.DirectoryName "ffprobe.exe") desktop/build/ffmpeg/
+          Copy-Item (Join-Path (Split-Path $bin.DirectoryName) "LICENSE") desktop/build/ffmpeg/LICENSE.txt -ErrorAction SilentlyContinue
+
+      - name: ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # static arm64 builds (with libass for captions) from https://ffmpeg.martin-riedl.de
+          for tool in ffmpeg ffprobe; do
+            # the redirect occasionally 404s for a moment, so retry
+            curl -fsSL --retry 6 --retry-all-errors --retry-delay 5 -o "$tool.zip" \
+              "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/$tool.zip"
+            unzip -o "$tool.zip" -d desktop/build/ffmpeg
+          done
+          chmod +x desktop/build/ffmpeg/ffmpeg desktop/build/ffmpeg/ffprobe
+          desktop/build/ffmpeg/ffmpeg -hide_banner -filters | grep -q " ass " || (echo "ffmpeg lacks libass" && exit 1)
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build the app
+        working-directory: desktop/src-tauri
+        run: npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundle }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vorbix-clipper-${{ runner.os }}
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg

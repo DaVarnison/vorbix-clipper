@@ -1,0 +1,8 @@
+# Keep LF line endings in the repo so the Mac build and Docker see the same files as Windows.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.ttf binary
+*.otf binary
+*.png binary
+*.ico binary
+*.icns binary

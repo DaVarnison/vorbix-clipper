@@ -1,0 +1,12 @@
+flask>=3.0
+requests>=2.31
+numpy>=1.26
+opencv-python-headless>=4.9,<5   # 5.x dropped the Haar cascades; the scikit-image fallback is ~6x slower
+scikit-image>=0.22
+scikit-learn>=1.4
+Pillow>=10.0
+faster-whisper>=1.0
+yt-dlp>=2024.10.1
+# Optional, NVIDIA GPU transcription (Windows/Linux): CUDA 12 libraries for faster-whisper
+# nvidia-cublas-cu12
+# nvidia-cudnn-cu12>=9,<10

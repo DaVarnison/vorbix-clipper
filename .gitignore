@@ -1,0 +1,11 @@
+data/
+__pycache__/
+*.pyc
+.env
+.venv/
+.claude/
+*.log
+# desktop app build output
+desktop/build/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/

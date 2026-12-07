@@ -1,0 +1,404 @@
+"""Background processing: the clipping pipeline and the render queue."""
+import json
+import os
+import shutil
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+
+import db
+from engine import analyze, broll, chat, gpu, ingest, llm, plans, reframe, render, transcribe
+
+STAGES = [("download", "Uploading video"), ("prepare", "Preparing video"), ("transcribe", "Transcribing"),
+          ("analyze", "Finding the best moments"), ("score", "Scoring virality"),
+          ("reframe", "Auto Reframe: tracking speakers"), ("finish", "Polishing clips")]
+
+render_pool = ThreadPoolExecutor(max_workers=int(os.environ.get("VORBIX_RENDER_WORKERS", "1")))
+_render_futures = {}
+_lock = threading.Lock()
+
+
+def project_dir(pid):
+    d = os.path.join(db.DATA_DIR, "projects", str(pid))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _set(pid, stage=None, progress=None, **kw):
+    if stage:
+        kw["stage"] = stage
+    if progress is not None:
+        kw["progress"] = round(progress, 3)
+    kw["updated_at"] = time.time()
+    db.update("projects", pid, **kw)
+
+
+def process(pid):
+    p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+    opts = db.jload(p["options"], {})
+    d = project_dir(pid)
+    try:
+        _set(pid, "download", 0.02, status="processing")
+        src = p["file_path"]
+        tf = opts.get("timeframe")
+        if p["source_type"] == "link" and opts.get("downloaded") and src and os.path.exists(src):
+            if "source_offset" in opts:  # a retry: the section was already fetched
+                tf = None
+        elif p["source_type"] == "link":
+            src, title, offset = ingest.download(p["source_url"], d, lambda f: _set(pid, progress=0.02 + 0.12 * f),
+                                                 section=tf)
+            opts["downloaded"] = True
+            if offset or (tf and float(tf[0]) == 0 and float(tf[1]) < 1e9):
+                # only the requested section was downloaded: its t=0 is the timeframe start, so the whole local
+                # file is the processing range. Keep the offset so times can be mapped back to the source.
+                opts["source_offset"] = offset
+                tf = None
+            db.update("projects", pid, options=json.dumps(opts))
+            _set(pid, file_path=src, title=p["title"] or title)
+        info = ingest.probe(src)
+        _set(pid, "prepare", 0.15, duration=info["duration"], width=info["width"], height=info["height"],
+             fps=info["fps"])
+        if tf:
+            tf = [max(0.0, float(tf[0])), min(info["duration"], float(tf[1]))]
+        span = (tf[1] - tf[0]) if tf else info["duration"]
+        if not p["credits_used"]:  # a retry of an already-charged project isn't charged again
+            if plans.credits_left() < plans.credits_for(span):
+                raise RuntimeError(f"Not enough credits: this video needs {plans.credits_for(span)}, "
+                                   f"you have {plans.credits_left()}. Upgrade or pick a shorter processing timeframe.")
+            used = plans.charge(pid, span)
+            _set(pid, credits_used=used)
+        proxy = os.path.join(d, "proxy.mp4")
+        if not (p["proxy_path"] and os.path.exists(proxy) and os.path.getsize(proxy) > 0):
+            ingest.make_proxy(src, proxy, duration=info["duration"],
+                              progress_cb=lambda f: _set(pid, progress=0.15 + 0.1 * f))
+        thumb = ingest.make_thumb(proxy, os.path.join(d, "thumb.jpg"), min(5, info["duration"] / 3))
+        _set(pid, proxy_path=proxy, thumb_path=thumb, progress=0.25)
+
+        _set(pid, "transcribe", 0.27)
+        wav = ingest.extract_audio(src, os.path.join(d, "audio.wav"), tf[0] if tf else None, tf[1] if tf else None)
+        sidecar = opts.get("sidecar")
+        res, engine = transcribe.transcribe(wav, p["language"], sidecar,
+                                            lambda f: _set(pid, progress=0.27 + 0.3 * f))
+        words = res["words"]
+        if tf:
+            for w in words:
+                w["s"] = round(w["s"] + tf[0], 3)
+                w["e"] = round(w["e"] + tf[0], 3)
+        if not words:
+            raise RuntimeError("No speech was found in this video.")
+        db.conn().execute("INSERT OR REPLACE INTO transcripts(project_id, words, language) VALUES(?,?,?)",
+                          (pid, json.dumps(words), res.get("language")))
+        db.conn().commit()
+        _set(pid, "analyze", 0.6, asr_engine=engine, language=res.get("language") or p["language"])
+
+        length = opts.get("clip_length", "auto")
+        prompt = opts.get("prompt", "")
+        trends = [t.strip().lower() for t in (db.get_setting("trends") or "").split(",") if t.strip()] or None
+        clips, ai = [], "heuristic"
+        if llm.engine_name():
+            try:
+                clips = analyze.llm_clips(words, info["duration"], length, opts.get("max_clips"), tf, prompt,
+                                          opts.get("genre", ""), trends)
+                ai = llm.engine_name()
+            except Exception:
+                traceback.print_exc()
+        if not clips:
+            try:
+                energy = analyze.loudness(wav, offset=tf[0] if tf else 0.0)
+            except Exception:
+                traceback.print_exc()
+                energy = None
+            chat_prof = _chat_profile(p, opts, d, info["duration"])
+            clips = analyze.find_clips(words, info["duration"], length, opts.get("max_clips"), tf, trends, prompt,
+                                       energy, chat_prof)
+        if not clips:
+            raise RuntimeError("Couldn't find any complete moments in the requested clip length. "
+                               "Try a shorter clip length.")
+        _set(pid, "score", 0.7, ai_engine=ai)
+
+        _set(pid, "reframe", 0.72)
+        samples = []
+        for k, c in enumerate(clips):
+            samples += reframe.analyze_range(proxy, max(0, c["start"] - 0.5), c["end"] + 0.5,
+                                             info["width"], info["height"])
+            _set(pid, progress=0.72 + 0.23 * (k + 1) / len(clips))
+        samples.sort(key=lambda s: s["t"])
+        clips = analyze.streamer_adjust(clips, samples)  # streamer on cam vs game dialogue / cutscenes
+        db.conn().execute("UPDATE transcripts SET faces=? WHERE project_id=?", (json.dumps(samples), pid))
+        db.conn().commit()
+
+        _set(pid, "finish", 0.96)
+        brand = _brand(opts.get("brand_kit_id"))
+        want_broll = bool(opts.get("broll", brand.get("broll")))
+        for rank, c in enumerate(clips, 1):
+            i0, i1 = render.clip_word_range(words, c["start"], c["end"])
+            edits = {
+                "brand_kit_id": opts.get("brand_kit_id"),
+                "keywords_idx": analyze.keyword_flags(words, i0, i1, c["keywords"]),
+                "broll_enabled": want_broll,
+                "broll": broll.plan_spots(words, i0, i1, c["keywords"]),
+                "remove_fillers": bool(opts.get("remove_fillers", brand.get("remove_fillers"))),
+                "remove_silences": bool(opts.get("remove_silences", brand.get("remove_silences"))),
+                "aspect": opts.get("aspect") or brand.get("aspect", "9:16"),
+                "layout": brand.get("layout", "auto"),
+                "headline": brand.get("headline", True),
+            }
+            db.insert("clips", project_id=pid, rank=rank, start=c["start"], end=c["end"], title=c["title"],
+                      description=c["description"], hashtags=json.dumps(c["hashtags"]), score=c["score"],
+                      breakdown=json.dumps(c["breakdown"]), reason=c["reason"], keywords=json.dumps(c["keywords"]),
+                      edits=json.dumps(edits), created_at=time.time(), updated_at=time.time())
+        _set(pid, "done", 1.0, status="done")
+        try:
+            os.remove(wav)
+        except OSError:
+            pass
+    except Exception as e:
+        traceback.print_exc()
+        _set(pid, status="failed", error=str(e)[:1500])
+
+
+# ---------------------------------------------------------------- save space
+# Once clips are picked, only the footage around them is needed. "Save space" (on by default, Settings) replaces
+# the full source and proxy with short re-encoded pieces around each clip, so a 16 GB stream drops to ~1 GB.
+FOOTAGE_PAD = 60.0  # seconds kept either side of each clip (the editor's extend/trim range)
+
+
+def save_space_on():
+    return (db.get_setting("save_space") or "1") == "1"
+
+
+def footage_windows(ranges, duration, pad=None):
+    pad = FOOTAGE_PAD if pad is None else pad
+    out = []
+    for s, e in sorted(ranges):
+        a, b = max(0.0, s - pad), min(duration, e + pad)
+        if out and a <= out[-1][1] + 5:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def source_for(p, start, end):
+    """(file, offset) holding source time [start, end]: the full source, or the kept piece around a clip."""
+    pieces = db.jload(p["options"], {}).get("footage")
+    if not pieces:
+        return p["file_path"], 0.0
+    for w in pieces:
+        if start >= w["a"] - 0.05 and end <= w["b"] + 0.05:
+            return w["src"], w["a"]
+    raise RuntimeError("That part of the video was removed to save space: only the minute either side of each "
+                       "clip is kept. Trim the clip back inside that range, or process the video again.")
+
+
+def proxy_for(p, t):
+    """(url, offset) of the browser proxy that covers source time t."""
+    pieces = db.jload(p["options"], {}).get("footage")
+    if not pieces:
+        return f"/api/projects/{p['id']}/proxy", 0.0
+    k = min(range(len(pieces)), key=lambda i: 0 if pieces[i]["a"] <= t <= pieces[i]["b"]
+            else min(abs(t - pieces[i]["a"]), abs(t - pieces[i]["b"])))
+    return f"/api/projects/{p['id']}/proxy?w={k}", pieces[k]["a"]
+
+
+def _try_remove(path):
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+        return True
+    except OSError:  # still open (a render is reading it); the next sweep retries
+        return False
+
+
+def compact(pid):
+    """Keep only the footage around this project's clips. Safe to call repeatedly."""
+    p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+    if not p or p["status"] != "done":
+        return
+    opts = db.jload(p["options"], {})
+    if opts.get("footage"):  # done before: finish deleting anything a render had open
+        _try_remove(p["file_path"])
+        _try_remove(p["proxy_path"])
+        return
+    src, prox = p["file_path"], p["proxy_path"]
+    if opts.get("compact_checked") or not (src and os.path.exists(src) and prox and os.path.exists(prox)):
+        return
+    ranges = []
+    for c in db.q("SELECT start, end, edits FROM clips WHERE project_id=?", (pid,)):
+        e = db.jload(c["edits"], {})
+        ranges.append((min(c["start"], float(e.get("start", c["start"]))), max(c["end"], float(e.get("end", c["end"])))))
+    wins = footage_windows(ranges, p["duration"])
+    if not ranges or sum(b - a for a, b in wins) > 0.75 * p["duration"]:
+        opts["compact_checked"] = True  # clips cover most of the video: nothing worth trimming
+        db.update("projects", pid, options=json.dumps(opts))
+        return
+    d = project_dir(pid)
+    before = os.path.getsize(src) + os.path.getsize(prox)
+    pieces, made = [], []
+    t0 = time.time()
+    try:
+        for k, (a, b) in enumerate(wins):
+            f, px = os.path.join(d, f"footage_{k}.mp4"), os.path.join(d, f"proxy_{k}.mp4")
+            made += [f, px]
+            # exports are 30 fps, so the kept footage is too (halves size and encode time for 60 fps streams)
+            tail = ["-map", "0:v:0", "-map", "0:a:0"] + gpu.archive() + \
+                ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", f]
+            cut = ["-ss", f"{a:.3f}", "-to", f"{b:.3f}"]
+            cmds = [["ffmpeg", "-y", "-v", "error"] + pre + cut + ["-i", src, "-vf", vf] + tail
+                    for pre, vf in gpu.decode_attempts("fps='min(30,source_fps)'")]
+            for i, cmd in enumerate(cmds):
+                try:
+                    ingest.run_ffmpeg(cmd)
+                    break
+                except Exception:
+                    if i == len(cmds) - 1:
+                        raise
+            # the browser preview of this piece: 720p H.264 (plays everywhere), lighter than the full proxy
+            ingest.run_ffmpeg(["ffmpeg", "-y", "-v", "error"] + cut + ["-i", prox, "-map", "0:v:0", "-map", "0:a:0"]
+                              + gpu.h264(28) + ["-g", "30", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", px])
+            for path in (f, px):
+                got = ingest.probe(path)["duration"]
+                if abs(got - (b - a)) > 1.5:
+                    raise RuntimeError(f"{os.path.basename(path)} is {got:.1f}s, expected {b - a:.1f}s")
+            pieces.append({"a": round(a, 3), "b": round(b, 3), "src": f, "proxy": px})
+    except Exception:
+        traceback.print_exc()
+        for f in made:
+            _try_remove(f)
+        opts["compact_checked"] = True  # don't retry forever; the full files are untouched
+        db.update("projects", pid, options=json.dumps(opts))
+        return
+    after = sum(os.path.getsize(x) for w in pieces for x in (w["src"], w["proxy"]))
+    opts.update(footage=pieces, footage_saved=before - after)
+    db.update("projects", pid, options=json.dumps(opts))
+    _try_remove(src)
+    _try_remove(prox)
+    print(f"project {pid}: kept {len(pieces)} pieces, {before / 1e9:.2f} GB -> {after / 1e9:.2f} GB "
+          f"in {time.time() - t0:.0f}s")
+
+
+def _next_to_compact():
+    if not save_space_on():
+        return None
+    for p in db.q("SELECT id, options, file_path, proxy_path FROM projects WHERE status='done' ORDER BY id"):
+        o = db.jload(p["options"], {})
+        if o.get("footage"):
+            if any(x and os.path.exists(x) for x in (p["file_path"], p["proxy_path"])):
+                return p["id"]  # leftover delete (a file that was open when the pieces were made)
+        elif not o.get("compact_checked"):
+            return p["id"]
+    return None
+
+
+def _chat_profile(p, opts, d, duration):
+    """Chat activity for the project's timeline: an uploaded chat log, else chat yt-dlp can fetch for the link.
+    Never fails the job; a video without chat is scored on the other signals."""
+    try:
+        path = opts.get("chat_file")
+        if not path and p["source_type"] == "link":
+            path = chat.fetch(p["source_url"], d, ingest._ytdlp_cmd())
+        if not path or not os.path.exists(path):
+            return None
+        msgs = chat.parse(path)
+        # a section download starts at the timeframe start; chat times are from the start of the source video
+        offset = float(opts.get("source_offset") or 0.0)
+        prof = chat.profile(msgs, offset=offset, duration=duration)
+        print(f"project {p['id']}: chat {len(msgs)} messages, {prof['messages'] if prof else 0} in range")
+        return prof
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
+def _brand(bid):
+    row = db.q1("SELECT * FROM brand_kits WHERE id=?", (bid,)) if bid else None
+    row = row or db.q1("SELECT * FROM brand_kits WHERE is_default=1") or db.q1("SELECT * FROM brand_kits")
+    b = db.jload(row["settings"], {}) if row else {}
+    b["_logo"] = row["logo_path"] if row else None
+    b["_id"] = row["id"] if row else None
+    return b
+
+
+def brand_for_clip(clip):
+    edits = db.jload(clip["edits"], {})
+    return _brand(edits.get("brand_kit_id"))
+
+
+class PipelineWorker(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.wake = threading.Event()
+
+    def run(self):
+        # resume anything interrupted by a restart
+        for p in db.q("SELECT id FROM projects WHERE status='processing'"):
+            db.update("projects", p["id"], status="queued")
+        while True:
+            p = db.q1("SELECT id FROM projects WHERE status='queued' ORDER BY id LIMIT 1")
+            if p:
+                process(p["id"])
+                continue
+            c = _next_to_compact()  # idle: shrink finished projects (runs between jobs, never during one)
+            if c:
+                try:
+                    compact(c)
+                except Exception:
+                    traceback.print_exc()
+            self.wake.wait(2)
+            self.wake.clear()
+
+
+# ---------------------------------------------------------------- rendering
+def do_render(clip_id, quality="1080p"):
+    clip = db.q1("SELECT * FROM clips WHERE id=?", (clip_id,))
+    p = db.q1("SELECT * FROM projects WHERE id=?", (clip["project_id"],))
+    tr = db.q1("SELECT * FROM transcripts WHERE project_id=?", (p["id"],))
+    words = db.jload(tr["words"], [])
+    faces = db.jload(tr["faces"], [])
+    edits = db.jload(clip["edits"], {})
+    brand = brand_for_clip(clip)
+    plan = plans.current_plan()
+    db.update("clips", clip_id, render_status="rendering", render_progress=0, render_error=None)
+    try:
+        files = []
+        if edits.get("broll_enabled") and plan["broll"]:
+            cache = os.path.join(db.DATA_DIR, "broll")
+            orient = {"9:16": "portrait", "1:1": "square", "16:9": "landscape"}.get(edits.get("aspect", "9:16"))
+            for spot in edits.get("broll") or []:
+                if spot.get("enabled", True):
+                    path, _ = broll.fetch(spot.get("query") or spot["keyword"], cache, orient)
+                    files.append((spot, path))
+        wd = os.path.join(project_dir(p["id"]), f"clip_{clip_id}")
+        if os.path.isdir(wd):
+            shutil.rmtree(wd, ignore_errors=True)
+        src, off = source_for(p, float(edits.get("start", clip["start"])), float(edits.get("end", clip["end"])))
+        out, dur = render.render_clip(src, p["width"], p["height"], words, clip, edits, brand, faces, wd,
+                                      quality, plan["watermark"], files, brand.get("_logo"),
+                                      lambda f: db.update("clips", clip_id, render_progress=round(f, 3)),
+                                      src_offset=off)
+        db.update("clips", clip_id, render_status="done", render_path=out, render_progress=1.0,
+                  updated_at=time.time())
+        return out
+    except Exception as e:
+        traceback.print_exc()
+        db.update("clips", clip_id, render_status="failed", render_error=str(e)[-1500:])
+        raise
+
+
+def queue_render(clip_id, quality="1080p"):
+    with _lock:
+        f = _render_futures.get(clip_id)
+        if f and not f.done():
+            return f
+        db.update("clips", clip_id, render_status="queued", render_progress=0)
+        f = render_pool.submit(do_render, clip_id, quality)
+        _render_futures[clip_id] = f
+        return f
+
+
+def ensure_render(clip_id):
+    clip = db.q1("SELECT * FROM clips WHERE id=?", (clip_id,))
+    if clip["render_status"] == "done" and clip["render_path"] and os.path.exists(clip["render_path"]):
+        return clip["render_path"]
+    return queue_render(clip_id).result()

@@ -1,0 +1,637 @@
+"""Vorbix Clipper - turn long videos into ranked, captioned, reframed short clips.
+Run:  python3 app.py   (then open http://localhost:8080)"""
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+
+from flask import Flask, Response, abort, jsonify, request, send_file, send_from_directory
+from werkzeug.utils import secure_filename
+
+import db
+import worker
+from engine import (analyze, broll, captions, gpu, gpupack, ingest, llm, plans, reframe, render, social, transcribe)
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 ** 3  # 10 GB uploads
+SECRET = os.environ.get("VORBIX_SECRET") or hashlib.sha256(db.DB_PATH.encode()).hexdigest()
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+
+
+def J(x, code=200):
+    return jsonify(x), code
+
+
+def err(msg, code=400):
+    return jsonify({"error": msg}), code
+
+
+# ------------------------------------------------------------------ static
+@app.get("/")
+def index():
+    return send_from_directory(os.path.join(ROOT, "static"), "index.html")
+
+
+@app.get("/static/<path:p>")
+def static_files(p):
+    return send_from_directory(os.path.join(ROOT, "static"), p)
+
+
+@app.get("/fonts/<path:p>")
+def fonts(p):
+    return send_from_directory(os.path.join(ROOT, "fonts"), p)
+
+
+# ------------------------------------------------------------------ meta
+@app.get("/api/meta")
+def meta():
+    return J({
+        "languages": transcribe.LANGUAGES,
+        "sources": [s[0] for s in ingest.SUPPORTED_SOURCES] + ["Public video URL", "Local upload (up to 10 GB)"],
+        "caption_styles": captions.CAPTION_STYLES, "default_brand": captions.DEFAULT_BRAND,
+        "clip_lengths": list(analyze.CLIP_LENGTHS), "fillers": sorted(analyze.FILLERS),
+        "emoji_map": analyze.EMOJI_MAP,
+        "asr_backends": transcribe.available_backends(), "ai_engine": llm.engine_name() or "heuristic",
+        "platforms": social.PLATFORMS, "platform_fields": social.REQUIRED,
+        "pexels": bool(os.environ.get("PEXELS_API_KEY")), "emoji_render": bool(render.emoji_font()),
+        "public_base_url": PUBLIC_BASE_URL, "plan": plans.summary(),
+        "trends": db.get_setting("trends", ""),
+        "save_space": worker.save_space_on(), "gpu_encode": gpu.label(),
+        "space_saved": sum(db.jload(r["options"], {}).get("footage_saved", 0)
+                           for r in db.q("SELECT options FROM projects")),
+    })
+
+
+@app.get("/api/gpu-pack")
+def gpu_pack_status():
+    return J(gpupack.status())
+
+
+@app.post("/api/gpu-pack")
+def gpu_pack_start():
+    s = gpupack.status()
+    if not s["available"]:
+        return err("The GPU pack needs an NVIDIA graphics card on Windows.")
+    return J(gpupack.start())
+
+
+@app.get("/api/plan")
+def get_plan():
+    return J(plans.summary())
+
+
+@app.post("/api/plan")
+def set_plan():
+    key = (request.json or {}).get("plan")
+    if key not in plans.PLANS:
+        return err("Unknown plan")
+    db.set_setting("plan", key)
+    db.set_setting("cycle_start", time.time())  # demo: switching plans starts a fresh credit cycle
+    return J(plans.summary())
+
+
+@app.post("/api/settings")
+def settings():
+    body = request.json or {}
+    if "trends" in body:
+        db.set_setting("trends", body["trends"])
+    if "save_space" in body:
+        db.set_setting("save_space", "1" if body["save_space"] else "0")
+        PIPE.wake.set()
+    return J({"ok": True})
+
+
+# ------------------------------------------------------------------ projects
+def _project_out(p, with_clips=False):
+    p = dict(p)
+    p["options"] = db.jload(p["options"], {})
+    p.pop("file_path", None)
+    p["thumb"] = f"/api/projects/{p['id']}/thumb" if p.get("thumb_path") else None
+    p["proxy"] = f"/api/projects/{p['id']}/proxy" if p.get("proxy_path") else None
+    p.pop("thumb_path", None)
+    p.pop("proxy_path", None)
+    p["stages"] = worker.STAGES
+    stats = db.q1("SELECT COUNT(*) n, MAX(score) top FROM clips WHERE project_id=?", (p["id"],))
+    p["clip_count"], p["top_score"] = stats["n"], stats["top"]
+    if p["created_at"] and plans.current_plan()["watermark"]:
+        p["expires_at"] = p["created_at"] + 3 * 86400
+    if with_clips:
+        p["clips"] = [_clip_out(c) for c in
+                      db.q("SELECT * FROM clips WHERE project_id=? ORDER BY score DESC, rank", (p["id"],))]
+    return p
+
+
+def _clip_out(c):
+    c = dict(c)
+    for k in ("hashtags", "breakdown", "keywords", "edits"):
+        c[k] = db.jload(c[k], [] if k in ("hashtags", "keywords") else {})
+    c["grades"] = {k: analyze.grade(v) for k, v in c["breakdown"].items()}
+    c["has_render"] = bool(c["render_path"] and os.path.exists(c["render_path"]) and c["render_status"] == "done")
+    c.pop("render_path", None)
+    e = c["edits"]
+    c["duration"] = round(float(e.get("end", c["end"])) - float(e.get("start", c["start"])), 2)
+    return c
+
+
+@app.get("/api/projects")
+def list_projects():
+    qs = request.args.get("q", "").strip().lower()
+    folder = request.args.get("folder")
+    rows = db.q("SELECT * FROM projects ORDER BY created_at DESC")
+    out = []
+    for p in rows:
+        if folder and str(p["folder_id"] or "") != folder:
+            continue
+        if qs:
+            hay = (p["title"] or "").lower() + " " + (p["source_url"] or "").lower()
+            if qs not in hay and not db.q1("SELECT 1 FROM clips WHERE project_id=? AND lower(title) LIKE ?",
+                                           (p["id"], f"%{qs}%")):
+                continue
+        out.append(_project_out(p))
+    return J(out)
+
+
+@app.post("/api/projects")
+def create_project():
+    f = request.files.get("file")
+    url = (request.form.get("url") or "").strip()
+    opts = json.loads(request.form.get("options") or "{}")
+    lang = request.form.get("language", "auto")
+    if not f and not url:
+        return err("Paste a video link or upload a file.")
+    if url and not ingest.detect_source(url):
+        return err("That link isn't from a supported source.")
+    pid = db.insert("projects", title=request.form.get("title") or (f.filename if f else None),
+                    source_type="file" if f else "link", source_url=url or None, language=lang,
+                    status="uploading" if f else "queued", stage="download", progress=0,
+                    options=json.dumps(opts), folder_id=opts.get("folder_id"), created_at=time.time(),
+                    updated_at=time.time())
+    d = worker.project_dir(pid)
+    if f:
+        ext = os.path.splitext(secure_filename(f.filename))[1] or ".mp4"
+        path = os.path.join(d, "source" + ext)
+        f.save(path)
+        db.update("projects", pid, file_path=path, status="queued",
+                  title=os.path.splitext(f.filename)[0][:120])
+    side = request.files.get("transcript")
+    if side:
+        sp = os.path.join(d, "transcript" + (os.path.splitext(side.filename)[1] or ".txt"))
+        side.save(sp)
+        opts["sidecar"] = sp
+        db.update("projects", pid, options=json.dumps(opts))
+    chat_f = request.files.get("chat")
+    if chat_f:
+        cp = os.path.join(d, "chat_upload" + (os.path.splitext(secure_filename(chat_f.filename))[1] or ".json"))
+        chat_f.save(cp)
+        opts["chat_file"] = cp
+        db.update("projects", pid, options=json.dumps(opts))
+    PIPE.wake.set()
+    return J(_project_out(db.q1("SELECT * FROM projects WHERE id=?", (pid,))), 201)
+
+
+@app.get("/api/projects/<int:pid>")
+def get_project(pid):
+    p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+    if not p:
+        abort(404)
+    return J(_project_out(p, True))
+
+
+@app.patch("/api/projects/<int:pid>")
+def patch_project(pid):
+    body = request.json or {}
+    kw = {k: body[k] for k in ("title", "folder_id") if k in body}
+    db.update("projects", pid, **kw)
+    return J(_project_out(db.q1("SELECT * FROM projects WHERE id=?", (pid,))))
+
+
+@app.post("/api/projects/<int:pid>/retry")
+def retry_project(pid):
+    db.conn().execute("DELETE FROM clips WHERE project_id=?", (pid,))
+    db.update("projects", pid, status="queued", error=None, progress=0, stage="download")
+    PIPE.wake.set()
+    return J({"ok": True})
+
+
+@app.delete("/api/projects/<int:pid>")
+def delete_project(pid):
+    import shutil
+    db.conn().execute("DELETE FROM posts WHERE clip_id IN (SELECT id FROM clips WHERE project_id=?)", (pid,))
+    db.conn().execute("DELETE FROM clips WHERE project_id=?", (pid,))
+    db.conn().execute("DELETE FROM transcripts WHERE project_id=?", (pid,))
+    db.delete("projects", pid)
+    shutil.rmtree(os.path.join(db.DATA_DIR, "projects", str(pid)), ignore_errors=True)
+    return J({"ok": True})
+
+
+@app.get("/api/projects/<int:pid>/proxy")
+def proxy(pid):
+    p = db.q1("SELECT proxy_path, options FROM projects WHERE id=?", (pid,))
+    if not p:
+        abort(404)
+    pieces = db.jload(p["options"], {}).get("footage")
+    if pieces:  # save-space projects: one small proxy per kept piece (?w=index)
+        k = request.args.get("w", 0, type=int)
+        if not 0 <= k < len(pieces):
+            abort(404)
+        return send_file(pieces[k]["proxy"], mimetype="video/mp4", conditional=True)
+    if not p["proxy_path"] or not os.path.exists(p["proxy_path"]):
+        abort(404)
+    return send_file(p["proxy_path"], mimetype="video/mp4", conditional=True)
+
+
+@app.get("/api/projects/<int:pid>/thumb")
+def thumb(pid):
+    p = db.q1("SELECT thumb_path FROM projects WHERE id=?", (pid,))
+    if not p or not p["thumb_path"]:
+        abort(404)
+    return send_file(p["thumb_path"], mimetype="image/jpeg", max_age=3600)
+
+
+@app.get("/api/projects/<int:pid>/transcript")
+def project_transcript(pid):
+    tr = db.q1("SELECT words, language FROM transcripts WHERE project_id=?", (pid,))
+    if not tr:
+        abort(404)
+    return J({"words": db.jload(tr["words"], []), "language": tr["language"]})
+
+
+# ------------------------------------------------------------------ folders
+@app.get("/api/folders")
+def folders():
+    return J(db.q("SELECT f.*, (SELECT COUNT(*) FROM projects p WHERE p.folder_id=f.id) n FROM folders f ORDER BY name"))
+
+
+@app.post("/api/folders")
+def add_folder():
+    name = (request.json or {}).get("name", "").strip()
+    if not name:
+        return err("Folder needs a name")
+    return J({"id": db.insert("folders", name=name[:60], created_at=time.time())}, 201)
+
+
+@app.delete("/api/folders/<int:fid>")
+def del_folder(fid):
+    db.conn().execute("UPDATE projects SET folder_id=NULL WHERE folder_id=?", (fid,))
+    db.delete("folders", fid)
+    return J({"ok": True})
+
+
+# ------------------------------------------------------------------ clips
+def _clip_ctx(cid):
+    c = db.q1("SELECT * FROM clips WHERE id=?", (cid,))
+    if not c:
+        abort(404)
+    p = db.q1("SELECT * FROM projects WHERE id=?", (c["project_id"],))
+    tr = db.q1("SELECT * FROM transcripts WHERE project_id=?", (p["id"],))
+    return c, p, db.jload(tr["words"], []), db.jload(tr["faces"], [])
+
+
+def _editor_payload(cid):
+    c, p, words, faces = _clip_ctx(cid)
+    edits = db.jload(c["edits"], {})
+    start, end = float(edits.get("start", c["start"])), float(edits.get("end", c["end"]))
+    segs, out_words = render.timeline(words, start, end, edits)
+    brand = worker.brand_for_clip(c)
+    aspect = edits.get("aspect") or brand.get("aspect", "9:16")
+    layout = edits.get("layout") or brand.get("layout", "auto")
+    shots = edits.get("camera") or reframe.plan_camera(faces, start, end, aspect, layout, p["width"] / p["height"])
+    lo = next((i for i, w in enumerate(words) if w["s"] >= start - 60), 0)
+    hi = next((i for i, w in enumerate(words) if w["s"] > end + 60), len(words))
+    i0, i1 = render.clip_word_range(words, start, end)
+    logo = brand.pop("_logo", None)
+    purl, poff = worker.proxy_for(p, segs[0][0] if segs else start)
+    return {
+        "clip": _clip_out(c), "project": _project_out(p), "proxy": {"url": purl, "offset": poff},
+        "words": [dict(w, i=i) for i, w in enumerate(words[lo:hi], lo)], "i0": i0, "i1": i1,
+        "segments": segs, "out_words": out_words, "out_duration": render.seg_duration(segs),
+        "shots": shots, "brand": brand, "logo": f"/api/brand-kits/{brand['_id']}/logo" if logo else None,
+        "src": {"w": p["width"], "h": p["height"], "duration": p["duration"]},
+        "fillers": [i for i in range(i0, i1 + 1) if analyze.is_filler(words, i)],
+        "plan": plans.summary(),
+    }
+
+
+@app.get("/api/clips/<int:cid>")
+def get_clip(cid):
+    return J(_editor_payload(cid))
+
+
+@app.patch("/api/clips/<int:cid>")
+def patch_clip(cid):
+    c, p, words, faces = _clip_ctx(cid)
+    body = request.json or {}
+    kw = {}
+    for k in ("title", "description"):
+        if k in body:
+            kw[k] = str(body[k])[:2000]
+    if "hashtags" in body:
+        kw["hashtags"] = json.dumps(body["hashtags"])
+    if "feedback" in body:
+        kw["feedback"] = int(body["feedback"])
+    if "edits" in body:
+        edits = db.jload(c["edits"], {})
+        new = body["edits"]
+        # camera plan depends on layout/aspect/boundaries; drop a stale manual plan
+        if any(k in new for k in ("layout", "aspect", "start", "end")) and "camera" not in new:
+            edits.pop("camera", None)
+        edits.update(new)
+        edits = {k: v for k, v in edits.items() if v is not None}
+        kw["edits"] = json.dumps(edits)
+    if kw:
+        kw["updated_at"] = time.time()
+        if "edits" in kw or "title" in kw:
+            kw["render_status"] = "stale" if c["render_status"] == "done" else c["render_status"]
+        db.update("clips", cid, **kw)
+    return J(_editor_payload(cid))
+
+
+@app.post("/api/clips/<int:cid>/render")
+def render_clip(cid):
+    q = (request.json or {}).get("quality", "1080p")
+    worker.queue_render(cid, q)
+    return J({"ok": True})
+
+
+@app.get("/api/clips/<int:cid>/status")
+def clip_status(cid):
+    c = db.q1("SELECT render_status, render_progress, render_error FROM clips WHERE id=?", (cid,))
+    return J(c)
+
+
+@app.get("/api/clips/<int:cid>/download")
+def download_clip(cid):
+    c = db.q1("SELECT * FROM clips WHERE id=?", (cid,))
+    if not c or not c["render_path"] or not os.path.exists(c["render_path"]):
+        abort(404)
+    name = re.sub(r"[^\w\- ]", "", c["title"] or f"clip {cid}").strip()[:60] or f"clip {cid}"
+    return send_file(c["render_path"], mimetype="video/mp4", as_attachment=request.args.get("dl") == "1",
+                     download_name=f"{name}.mp4", conditional=True)
+
+
+@app.get("/public/clips/<int:cid>.mp4")
+def public_clip(cid):
+    sig = request.args.get("sig", "")
+    if not hmac.compare_digest(sig, _sig(cid)):
+        abort(403)
+    return download_clip(cid)
+
+
+def _sig(cid):
+    return hmac.new(SECRET.encode(), str(cid).encode(), "sha256").hexdigest()[:24]
+
+
+def public_url_for(cid):
+    return f"{PUBLIC_BASE_URL}/public/clips/{cid}.mp4?sig={_sig(cid)}" if PUBLIC_BASE_URL else None
+
+
+@app.get("/api/clips/<int:cid>/srt")
+def clip_srt(cid):
+    d = _editor_payload(cid)
+    return Response(render.srt(d["out_words"]), mimetype="text/plain",
+                    headers={"Content-Disposition": f"attachment; filename=clip_{cid}.srt"})
+
+
+@app.get("/api/clips/<int:cid>/xml")
+def clip_xml(cid):
+    c, p, words, _ = _clip_ctx(cid)
+    edits = db.jload(c["edits"], {})
+    segs, _ = render.timeline(words, float(edits.get("start", c["start"])), float(edits.get("end", c["end"])), edits)
+    try:
+        src, off = worker.source_for(p, segs[0][0], segs[-1][1]) if segs else (p["file_path"], 0.0)
+    except RuntimeError as e:
+        return err(str(e))
+    dur = ingest.probe(src)["duration"] if off else p["duration"]
+    xml = render.premiere_xml(c["title"] or f"Clip {cid}", os.path.abspath(src), dur, p["fps"],
+                              p["width"], p["height"], [(s - off, e - off) for s, e in segs])
+    return Response(xml, mimetype="application/xml",
+                    headers={"Content-Disposition": f"attachment; filename=clip_{cid}.xml"})
+
+
+@app.post("/api/clips/<int:cid>/rewrite")
+def rewrite(cid):
+    """Regenerate title, description and hashtags."""
+    d = _editor_payload(cid)
+    text = " ".join(w["w"] for w in d["out_words"])
+    kind = (request.json or {}).get("kind", "title, description and hashtags")
+    if llm.engine_name():
+        try:
+            r = llm.rewrite_copy(text, kind)
+            return J({"title": r.get("title"), "description": r.get("description"), "hashtags": r.get("hashtags")})
+        except Exception as e:
+            print("rewrite failed", e)
+    words = [{"w": w["w"], "s": w["s"], "e": w["e"]} for w in d["out_words"]]
+    sents = analyze.sentences(words)
+    idf = analyze._idf(sents)
+    kws = analyze.keywords_for(words, 0, len(words) - 1, idf)
+    import random
+    i0 = random.randrange(0, max(1, len(words) // 2))
+    title = analyze.make_title(words, i0, len(words) - 1, kws)
+    return J({"title": title, "description": analyze.make_description(words, 0, len(words) - 1, title),
+              "hashtags": analyze.make_hashtags(kws, [])})
+
+
+@app.get("/api/broll/preview")
+def broll_preview():
+    kw = request.args.get("keyword", "").strip()[:40]
+    orient = {"9:16": "portrait", "1:1": "square", "16:9": "landscape"}.get(request.args.get("aspect"), "portrait")
+    if not kw:
+        return err("keyword required")
+    if not plans.current_plan()["broll"]:
+        return err("AI B-roll is a Pro feature. Upgrade on the Plans page.", 402)
+    path, source = broll.fetch(kw, os.path.join(db.DATA_DIR, "broll"), orient)
+    return J({"url": "/media/broll/" + os.path.basename(path), "source": source})
+
+
+@app.get("/media/broll/<name>")
+def broll_media(name):
+    return send_from_directory(os.path.join(db.DATA_DIR, "broll"), secure_filename(name), mimetype="video/mp4",
+                               conditional=True)
+
+
+# ------------------------------------------------------------------ brand kits
+def _kit_out(k):
+    k = dict(k)
+    k["settings"] = dict(captions.DEFAULT_BRAND, **db.jload(k["settings"], {}))
+    k["logo"] = f"/api/brand-kits/{k['id']}/logo?v={int(os.path.getmtime(k['logo_path']))}" \
+        if k.get("logo_path") and os.path.exists(k["logo_path"]) else None
+    k.pop("logo_path", None)
+    return k
+
+
+@app.get("/api/brand-kits")
+def kits():
+    return J([_kit_out(k) for k in db.q("SELECT * FROM brand_kits ORDER BY is_default DESC, id")])
+
+
+@app.post("/api/brand-kits")
+def add_kit():
+    limit = plans.current_plan()["brand_kits"]
+    n = db.q1("SELECT COUNT(*) n FROM brand_kits")["n"]
+    if n >= limit:
+        return err(f"Your plan includes {limit} brand template{'s' if limit > 1 else ''}. Upgrade for more.", 402)
+    body = request.json or {}
+    kid = db.insert("brand_kits", name=body.get("name", "New template")[:60],
+                    settings=json.dumps(dict(captions.DEFAULT_BRAND, **body.get("settings", {}))),
+                    created_at=time.time())
+    return J(_kit_out(db.q1("SELECT * FROM brand_kits WHERE id=?", (kid,))), 201)
+
+
+@app.patch("/api/brand-kits/<int:kid>")
+def patch_kit(kid):
+    k = db.q1("SELECT * FROM brand_kits WHERE id=?", (kid,))
+    if not k:
+        abort(404)
+    body = request.json or {}
+    kw = {}
+    if "name" in body:
+        kw["name"] = body["name"][:60]
+    if "settings" in body:
+        s = db.jload(k["settings"], {})
+        s.update(body["settings"])
+        kw["settings"] = json.dumps(s)
+    if body.get("is_default"):
+        db.conn().execute("UPDATE brand_kits SET is_default=0")
+        kw["is_default"] = 1
+    db.update("brand_kits", kid, **kw)
+    db.conn().execute("UPDATE clips SET render_status='stale' WHERE render_status='done'")
+    db.conn().commit()
+    return J(_kit_out(db.q1("SELECT * FROM brand_kits WHERE id=?", (kid,))))
+
+
+@app.delete("/api/brand-kits/<int:kid>")
+def del_kit(kid):
+    if db.q1("SELECT COUNT(*) n FROM brand_kits")["n"] <= 1:
+        return err("Keep at least one brand template.")
+    db.delete("brand_kits", kid)
+    if not db.q1("SELECT 1 FROM brand_kits WHERE is_default=1"):
+        db.conn().execute("UPDATE brand_kits SET is_default=1 WHERE id=(SELECT MIN(id) FROM brand_kits)")
+        db.conn().commit()
+    return J({"ok": True})
+
+
+@app.post("/api/brand-kits/<int:kid>/logo")
+def kit_logo(kid):
+    f = request.files.get("logo")
+    if not f:
+        return err("No file")
+    ext = os.path.splitext(secure_filename(f.filename))[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        return err("Logo must be PNG, JPG or WEBP")
+    d = os.path.join(db.DATA_DIR, "brand")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"logo_{kid}.png")
+    from PIL import Image
+    Image.open(f.stream).convert("RGBA").save(path)
+    db.update("brand_kits", kid, logo_path=path)
+    return J(_kit_out(db.q1("SELECT * FROM brand_kits WHERE id=?", (kid,))))
+
+
+@app.delete("/api/brand-kits/<int:kid>/logo")
+def kit_logo_del(kid):
+    db.update("brand_kits", kid, logo_path=None)
+    return J({"ok": True})
+
+
+@app.get("/api/brand-kits/<int:kid>/logo")
+def kit_logo_get(kid):
+    k = db.q1("SELECT logo_path FROM brand_kits WHERE id=?", (kid,))
+    if not k or not k["logo_path"]:
+        abort(404)
+    return send_file(k["logo_path"], mimetype="image/png")
+
+
+# ------------------------------------------------------------------ social
+@app.get("/api/social/accounts")
+def accounts():
+    rows = db.q("SELECT id, platform, display_name, created_at FROM social_accounts ORDER BY platform")
+    return J(rows)
+
+
+@app.post("/api/social/accounts")
+def add_account():
+    body = request.json or {}
+    plat = body.get("platform")
+    if plat not in social.PLATFORMS:
+        return err("Unknown platform")
+    creds = body.get("credentials") or {}
+    missing = [k for k in social.REQUIRED[plat] if not creds.get(k)]
+    if missing:
+        return err("Missing: " + ", ".join(missing))
+    aid = db.insert("social_accounts", platform=plat, display_name=body.get("display_name") or social.PLATFORMS[plat],
+                    credentials=json.dumps(creds), created_at=time.time())
+    return J({"id": aid}, 201)
+
+
+@app.delete("/api/social/accounts/<int:aid>")
+def del_account(aid):
+    db.conn().execute("DELETE FROM posts WHERE account_id=? AND status='scheduled'", (aid,))
+    db.delete("social_accounts", aid)
+    return J({"ok": True})
+
+
+@app.get("/api/posts")
+def list_posts():
+    rows = db.q("""SELECT po.*, c.title clip_title, c.project_id, a.display_name account_name
+                   FROM posts po LEFT JOIN clips c ON c.id=po.clip_id
+                   LEFT JOIN social_accounts a ON a.id=po.account_id ORDER BY po.scheduled_at DESC""")
+    for r in rows:
+        r["result"] = db.jload(r["result"], None)
+    return J(rows)
+
+
+@app.post("/api/posts")
+def add_posts():
+    if not plans.current_plan()["scheduler"]:
+        return err("Posting and scheduling start on the Starter plan.", 402)
+    body = request.json or {}
+    cid = int(body["clip_id"])
+    when = float(body.get("scheduled_at") or time.time())
+    ids = []
+    for aid in body.get("account_ids", []):
+        a = db.q1("SELECT * FROM social_accounts WHERE id=?", (aid,))
+        if not a:
+            continue
+        ids.append(db.insert("posts", clip_id=cid, account_id=aid, platform=a["platform"],
+                             caption=body.get("caption", ""), scheduled_at=when, status="scheduled",
+                             created_at=time.time()))
+    if not ids:
+        return err("Pick at least one connected account.")
+    worker.queue_render(cid)  # have the file ready before the slot
+    return J({"ids": ids}, 201)
+
+
+@app.delete("/api/posts/<int:post_id>")
+def del_post(post_id):
+    db.delete("posts", post_id)
+    return J({"ok": True})
+
+
+@app.post("/api/posts/<int:post_id>/retry")
+def retry_post(post_id):
+    db.update("posts", post_id, status="scheduled", scheduled_at=time.time(), result=None)
+    return J({"ok": True})
+
+
+# ------------------------------------------------------------------ boot
+db.init()
+PIPE = worker.PipelineWorker()
+
+
+def start_background():
+    PIPE.start()
+    social.Scheduler(worker.ensure_render, public_url_for).start()
+
+
+def main():
+    start_background()
+    port = int(os.environ.get("PORT", 8080))
+    print(f"Vorbix Clipper running on http://localhost:{port}", flush=True)
+    app.run(host=os.environ.get("HOST", "0.0.0.0"), port=port, threaded=True)
+
+
+if __name__ == "__main__":
+    main()
