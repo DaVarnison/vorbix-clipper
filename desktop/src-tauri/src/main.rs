@@ -74,7 +74,16 @@ fn data_dir(app: &tauri::AppHandle) -> PathBuf {
         .join("data")
 }
 
-/// Stop the engine and everything it started.
+/// The Windows installer's answer to "Also set up free local AI?" (desktop/src-tauri/windows/hooks.nsh), read
+/// once and handed to the engine, which remembers it.
+fn installer_local_ai_answer(app: &tauri::AppHandle) -> Option<String> {
+    let path = app.path().app_config_dir().ok()?.join("local_ai.txt");
+    let answer = fs::read_to_string(&path).ok()?.trim().to_lowercase();
+    let _ = fs::remove_file(&path);
+    (answer == "yes" || answer == "no").then_some(answer)
+}
+
+/// Stop the engine and everything it started (ffmpeg, yt-dlp, the app's own Ollama).
 fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
@@ -84,6 +93,20 @@ fn kill_tree(child: &mut Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+    #[cfg(unix)]
+    {
+        // the engine leads its own process group (see start_engine), so this reaches its children too
+        let group = format!("-{}", child.id());
+        let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -119,12 +142,21 @@ fn start_engine(app: &tauri::AppHandle, port: u16) -> Result<(Child, PathBuf), S
         .env("PATH", path)
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
+        .env("VORBIX_DESKTOP", "1")
         .current_dir(&engine_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log2));
+    if let Some(answer) = installer_local_ai_answer(app) {
+        cmd.env("VORBIX_LOCAL_AI", answer);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("Couldn't start the clipping engine ({}): {e}", exe.display()))?;

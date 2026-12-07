@@ -26,7 +26,15 @@ OLLAMA_SUGGESTED = [
 
 
 def ollama_url():
-    return (os.environ.get("VORBIX_OLLAMA_URL") or db.get_setting("ollama_url") or "http://localhost:11434").rstrip("/")
+    from engine import localai
+    return localai.url()
+
+
+def _ollama_ready():
+    """Start the app's own Ollama (engine/localai.py) if it's installed and not running yet."""
+    from engine import localai
+    if localai.installed():
+        localai.ensure_running()
 
 
 def ollama_model():
@@ -52,6 +60,7 @@ def reads_full_transcript():
 def complete_json(system, user, max_tokens=4000):
     eng = engine_name()
     if eng == "ollama":
+        _ollama_ready()
         r = requests.post(f"{ollama_url()}/api/chat", timeout=300, json={
             "model": ollama_model(), "stream": False, "format": "json", "keep_alive": "10m",
             "options": {"temperature": 0.4, "num_ctx": 4096, "num_predict": max_tokens},
@@ -137,6 +146,7 @@ def warm_up():
 
     def run():
         try:
+            _ollama_ready()
             requests.post(f"{ollama_url()}/api/generate", json={"model": ollama_model(), "keep_alive": "30m"},
                           timeout=900)
         except Exception:
@@ -156,8 +166,12 @@ _pull = {"state": "idle", "model": None, "progress": 0.0, "error": None}
 
 def ollama_status():
     """Is Ollama running here, which models it has, and the state of a download started from Settings."""
+    from engine import localai
+    if localai.installed() and not localai.managed_running():
+        threading.Thread(target=localai.ensure_running, daemon=True).start()  # answers on the next poll
     out = {"url": ollama_url(), "model": ollama_model(), "running": False, "models": [],
-           "suggested": [{"name": n, "label": l, "note": d} for n, l, d in OLLAMA_SUGGESTED], "pull": dict(_pull)}
+           "suggested": [{"name": n, "label": l, "note": d} for n, l, d in OLLAMA_SUGGESTED], "pull": dict(_pull),
+           "local": localai.status()}
     try:
         r = requests.get(f"{ollama_url()}/api/tags", timeout=2)
         r.raise_for_status()
@@ -182,23 +196,7 @@ def pull_model(name):
 
     def run():
         try:
-            with requests.post(f"{ollama_url()}/api/pull", json={"model": name, "stream": True},
-                               stream=True, timeout=(5, 600)) as r:
-                r.raise_for_status()
-                done = {}
-                for line in r.iter_lines(chunk_size=None):  # as it arrives, so the bar moves smoothly
-                    if not line:
-                        continue
-                    ev = json.loads(line)
-                    if ev.get("error"):
-                        raise RuntimeError(ev["error"])
-                    if ev.get("total"):
-                        done[ev.get("digest")] = (ev.get("completed", 0), ev["total"])
-                        got = sum(c for c, _ in done.values())
-                        tot = sum(t for _, t in done.values())
-                        _pull["progress"] = got / tot if tot else 0.0
-                    if ev.get("status") == "success":
-                        break
+            pull_blocking(name, lambda f: _pull.update(progress=f))
             db.set_setting("ollama_model", name)  # downloaded from Settings to be used: switch to it
             _pull.update(state="done", progress=1.0)
         except Exception as e:
@@ -206,3 +204,27 @@ def pull_model(name):
 
     threading.Thread(target=run, daemon=True).start()
     return dict(_pull)
+
+
+def pull_blocking(name, progress_cb=None):
+    """Download a model through Ollama and wait; progress_cb gets 0..1."""
+    _ollama_ready()
+    with requests.post(f"{ollama_url()}/api/pull", json={"model": name, "stream": True},
+                       stream=True, timeout=(5, 600)) as r:
+        r.raise_for_status()
+        done = {}
+        for line in r.iter_lines(chunk_size=None):  # as it arrives, so the bar moves smoothly
+            if not line:
+                continue
+            ev = json.loads(line)
+            if ev.get("error"):
+                raise RuntimeError(ev["error"])
+            if ev.get("total"):
+                done[ev.get("digest")] = (ev.get("completed", 0), ev["total"])
+                got = sum(c for c, _ in done.values())
+                tot = sum(t for _, t in done.values())
+                if progress_cb and tot:
+                    progress_cb(got / tot)
+            if ev.get("status") == "success":
+                return
+    raise RuntimeError(f"The download of {name} stopped before it finished. Try again.")

@@ -59,8 +59,12 @@ NVIDIA's CUDA libraries (~2 GB) aren't in the installer: on an NVIDIA PC, Settin
 
 ## Local AI and notifications (Settings)
 
-- **Local AI (free, no key):** install [Ollama](https://ollama.com), then pick a model in Settings → Local AI
-  (the app downloads it; `qwen2.5:3b` fits a 4 GB graphics card). The built-in engine still finds the clips,
+- **Local AI (free, no key):** the Windows installer asks "Also set up free local AI?", and the Mac app asks on
+  first launch (or click **Set up local AI** in Settings). On yes, the app downloads Ollama's official standalone
+  build (checked against its published SHA-256) and the `qwen2.5:3b` model (about 3.6 GB in total, less without
+  an NVIDIA card) into its data folder, and runs it on 127.0.0.1:11435 only while the app is open
+  (`engine/localai.py`). An [Ollama](https://ollama.com) you installed yourself is used instead when it's running,
+  and Settings → Local AI lets you pick another model. The built-in engine still finds the clips,
   since it hears the audio and reads chat, and a small model can't read a 6-hour transcript at once. The model
   then grades each clip's hook, value and trend from its transcript (averaged with the built-in grades) and writes
   its title, caption and hashtags. About 5 seconds per clip on a GPU. If Ollama isn't running, clips use the

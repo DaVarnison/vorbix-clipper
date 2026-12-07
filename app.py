@@ -12,8 +12,8 @@ from werkzeug.utils import secure_filename
 
 import db
 import worker
-from engine import (analyze, broll, captions, gpu, gpupack, ingest, llm, notify, plans, reframe, render, social,
-                    transcribe)
+from engine import (analyze, broll, captions, gpu, gpupack, ingest, llm, localai, notify, plans, reframe, render,
+                    social, transcribe)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=None)
@@ -62,6 +62,7 @@ def meta():
         "public_base_url": PUBLIC_BASE_URL, "plan": plans.summary(),
         "trends": db.get_setting("trends", ""),
         "save_space": worker.save_space_on(), "gpu_encode": gpu.label(),
+        "local_ai_offer": localai.should_offer(),
         "space_saved": sum(db.jload(r["options"], {}).get("footage_saved", 0)
                            for r in db.q("SELECT options FROM projects")),
     })
@@ -129,6 +130,27 @@ def ollama_pull():
     if not llm.ollama_status()["running"]:
         return err("Ollama isn't running. Install it from ollama.com and start it, then try again.")
     return J(llm.pull_model(name))
+
+
+@app.get("/api/localai")
+def localai_status():
+    return J(localai.status())
+
+
+@app.post("/api/localai/setup")
+def localai_setup():
+    """Set up the app's own Ollama and the default model (the first-launch prompt's Yes, or Settings)."""
+    if not localai.asset():
+        return err("Built-in local AI isn't available on this system. Install Ollama from ollama.com instead.")
+    return J(localai.setup())
+
+
+@app.post("/api/localai/answer")
+def localai_answer():
+    """The first-launch prompt: 'yes' starts setup, 'no' stops asking (Settings still offers it)."""
+    yes = bool((request.json or {}).get("yes"))
+    db.set_setting("local_ai_offer", "yes" if yes else "no")
+    return J(localai.setup() if yes else localai.status())
 
 
 @app.get("/api/notify")
@@ -666,6 +688,7 @@ PIPE = worker.PipelineWorker()
 
 
 def start_background():
+    localai.on_boot()
     PIPE.start()
     social.Scheduler(worker.ensure_render, public_url_for).start()
 

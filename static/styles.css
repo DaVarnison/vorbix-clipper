@@ -171,6 +171,8 @@ h1{font-size:26px}h2{font-size:19px}h3{font-size:15px}
 .modal{background:rgba(17,25,48,.92);border:1px solid var(--line);border-radius:18px;padding:22px;width:min(560px,94vw);max-height:90vh;overflow:auto}
 .toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:#18213d;border:1px solid var(--line);padding:10px 16px;border-radius:10px;z-index:200;box-shadow:0 8px 30px rgba(0,0,0,.4)}
 .toast.bad{border-color:var(--bad)}
+.aipill{position:fixed;right:18px;bottom:18px;z-index:150;display:flex;flex-direction:column;gap:5px;width:250px;padding:12px 14px;border-radius:12px;background:#18213d;border:1px solid var(--line);box-shadow:0 8px 30px rgba(0,0,0,.4);color:inherit;text-decoration:none;font-size:13px}
+.aipill span{color:var(--muted)}
 
 /* plans */
 .plans{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}

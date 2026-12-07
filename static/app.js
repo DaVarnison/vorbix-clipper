@@ -708,9 +708,25 @@ async function settingsPage() {
     }
     if (pulling && s.pull.state === "done") { META = await api("/api/meta"); toast(`Local AI is on: ${s.pull.model}`); }
     pulling = false;
+    const L = s.local;
+    if (L.setup.state === "running") {
+      el.innerHTML = `<div class="small mb">${esc(L.setup.phase)}… ${Math.round(L.setup.progress * 100)}%</div><div class="prog"><i style="width:${L.setup.progress * 100}%"></i></div>
+        <div class="small muted mt">This runs in the background: you can keep using the app.</div>`;
+      timers.push(setTimeout(olc, 1500)); localAiPill(); return;
+    }
+    if (!s.running && L.installed) {
+      el.innerHTML = `<div class="small muted">Starting local AI…</div>`;
+      timers.push(setTimeout(olc, 2000)); return;
+    }
     if (!s.running) {
-      el.innerHTML = `<div class="small mb">${s.model ? `Set to <b>${esc(s.model)}</b>, but ` : ""}Ollama isn't running on this computer. Install it free from <a href="https://ollama.com/download" target="_blank" rel="noopener">ollama.com</a>, open it, then check again.${s.model ? " Until then, clips use the built-in engine." : ""}</div>
+      const failed = L.setup.state === "failed" ? `<div class="small mb" style="color:#fca5a5">Setup failed: ${esc(L.setup.error || "")}</div>` : "";
+      el.innerHTML = L.supported ? `${failed}<div class="small mb">Not set up yet. One click downloads it (about ${L.download_gb} GB) and runs it in the background whenever the app is open.</div>
+        <div class="row"><button class="btn primary" id="ols">Set up local AI</button>${s.model ? `<button class="btn" id="olx">Turn off</button>` : ""}</div>`
+        : `<div class="small mb">${s.model ? `Set to <b>${esc(s.model)}</b>, but ` : ""}Ollama isn't running on this computer. Install it free from <a href="https://ollama.com/download" target="_blank" rel="noopener">ollama.com</a>, open it, then check again.${s.model ? " Until then, clips use the built-in engine." : ""}</div>
         <div class="row"><button class="btn" id="olr">Check again</button>${s.model ? `<button class="btn" id="olx">Turn off</button>` : ""}</div>`;
+      if (el.querySelector("#ols")) el.querySelector("#ols").onclick = async () => {
+        try { await api("/api/localai/setup", { method: "POST" }); olc(); } catch (e) { toast(e.message, true); }
+      };
     } else {
       const sugg = s.suggested.filter((m) => !has(m.name));
       el.innerHTML = `${s.pull.state === "failed" ? `<div class="small mb" style="color:#fca5a5">Download failed: ${esc(s.pull.error || "")}</div>` : ""}
@@ -747,4 +763,45 @@ async function settingsPage() {
   $("#ts").onclick = async () => { await api("/api/settings", { method: "POST", json: { trends: $("#tr").value } }); META = await api("/api/meta"); toast("Saved"); };
 }
 
-route();
+/* ------------------------------------------------------------------ built-in local AI setup (engine/localai.py) */
+// A small progress pill while the app downloads its own Ollama and the model, on any page.
+let localAiTimer = null;
+async function localAiPill() {
+  clearTimeout(localAiTimer);
+  let s;
+  try { s = await api("/api/localai"); } catch { return; }
+  let pill = $("#aipill");
+  const st = s.setup;
+  if (st.state === "running") {
+    if (!pill) { pill = document.createElement("a"); pill.id = "aipill"; pill.className = "aipill"; pill.href = "#/settings"; document.body.appendChild(pill); }
+    pill.innerHTML = `<b>Setting up local AI</b><span>${esc(st.phase)}… ${Math.round(st.progress * 100)}%</span><div class="prog"><i style="width:${st.progress * 100}%"></i></div>`;
+    localAiTimer = setTimeout(localAiPill, 1500);
+    return;
+  }
+  if (pill) {
+    pill.remove();
+    META = await api("/api/meta");
+    if (st.state === "done") toast("Local AI is ready: new videos get AI-graded clips and titles.");
+    if (st.state === "failed") toast("Local AI setup failed: " + (st.error || "") + " You can retry in Settings.", true);
+  }
+}
+function localAiOffer() {
+  if (!META || !META.local_ai_offer) return;
+  api("/api/localai").then((s) => {
+    if (!s.offer) return;
+    modal(`<h2 style="margin-top:0">Set up free local AI?</h2>
+      <p>Vorbix Clipper can use an AI model that runs on your own computer to grade clips and write their titles, captions and hashtags.
+      Nothing is sent online and there's no account or key.</p>
+      <p class="small muted">It downloads about ${s.download_gb} GB once, in the background, so you can keep using the app. You can change this any time in Settings.</p>
+      <div class="row mt" style="justify-content:flex-end"><button class="btn" id="ain">Not now</button><button class="btn primary" id="aiy">Set it up</button></div>`,
+    (box, close) => {
+      box.querySelector("#ain").onclick = async () => { await api("/api/localai/answer", { method: "POST", json: { yes: false } }); META.local_ai_offer = false; close(); };
+      box.querySelector("#aiy").onclick = async () => {
+        try { await api("/api/localai/answer", { method: "POST", json: { yes: true } }); META.local_ai_offer = false; close(); localAiPill(); }
+        catch (e) { toast(e.message, true); }
+      };
+    });
+  });
+}
+
+route().then(() => { localAiPill(); localAiOffer(); });
