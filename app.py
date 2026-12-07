@@ -13,7 +13,7 @@ from werkzeug.utils import secure_filename
 import db
 import worker
 from engine import (analyze, broll, captions, gpu, gpupack, ingest, llm, localai, notify, plans, reframe, render,
-                    social, transcribe, updates)
+                    social, storage, transcribe, updates)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=None)
@@ -130,6 +130,31 @@ def ollama_pull():
     if not llm.ollama_status()["running"]:
         return err("Ollama isn't running. Install it from ollama.com and start it, then try again.")
     return J(llm.pull_model(name))
+
+
+@app.get("/api/storage")
+def storage_info():
+    return J(storage.info())
+
+
+@app.post("/api/storage")
+def storage_change():
+    """Settings > Storage. {"path": "...", "copy": true} or {"default": true}; takes effect on restart."""
+    body = request.json or {}
+    try:
+        if body.get("default"):
+            return J(storage.use_default())
+        return J(storage.change(body.get("path"), bool(body.get("copy"))))
+    except ValueError as e:
+        return err(str(e))
+
+
+@app.post("/api/storage/delete-old")
+def storage_delete_old():
+    try:
+        return J(storage.delete_old())
+    except ValueError as e:
+        return err(str(e))
 
 
 @app.get("/api/localai")

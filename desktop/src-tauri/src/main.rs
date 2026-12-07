@@ -54,6 +54,19 @@ fn engine_ready(port: u16) -> bool {
     }
 }
 
+/// A small text file written by the installer or Settings: UTF-16LE with a BOM (any folder name survives), or
+/// UTF-8 if someone edits it by hand.
+fn read_text(path: &std::path::Path) -> Option<String> {
+    let b = fs::read(path).ok()?;
+    let s = if b.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).into_owned()
+    };
+    Some(s.trim().trim_matches('\0').to_string())
+}
+
 fn data_dir(app: &tauri::AppHandle) -> PathBuf {
     if let Ok(d) = std::env::var("VORBIX_DATA") {
         if !d.trim().is_empty() {
@@ -61,8 +74,7 @@ fn data_dir(app: &tauri::AppHandle) -> PathBuf {
         }
     }
     if let Ok(cfg) = app.path().app_config_dir() {
-        if let Ok(s) = fs::read_to_string(cfg.join("data_dir.txt")) {
-            let s = s.trim();
+        if let Some(s) = read_text(&cfg.join("data_dir.txt")) {
             if !s.is_empty() {
                 return PathBuf::from(s);
             }
@@ -231,6 +243,12 @@ fn start_engine(app: &tauri::AppHandle, port: u16) -> Result<(Child, PathBuf), S
         .env("PYTHONUNBUFFERED", "1")
         .env("VORBIX_DESKTOP", "1")
         .env("VORBIX_VERSION", app.package_info().version.to_string())
+        // for Settings > Storage, which changes the folder by rewriting <config>/data_dir.txt
+        .env("VORBIX_CONFIG_DIR", app.path().app_config_dir().unwrap_or_default())
+        .env(
+            "VORBIX_DEFAULT_DATA",
+            app.path().app_local_data_dir().map(|d| d.join("data")).unwrap_or_default(),
+        )
         .current_dir(&engine_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))

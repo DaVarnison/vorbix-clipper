@@ -43,8 +43,11 @@ powershell -ExecutionPolicy Bypass -File desktop\build.ps1 -Stage D:\VorbixBuild
 ```
 
 The installer lands in `<Stage>\target\release\bundle\nsis\`. It installs per user (no admin prompt).
-The app keeps its data in `%LOCALAPPDATA%\com.vorbixstudios.clipper\data`; to use another drive, put the folder path
-in `%APPDATA%\com.vorbixstudios.clipper\data_dir.txt` (or set `VORBIX_DATA`).
+The installer asks where to keep videos, clips and the AI model (default
+`%LOCALAPPDATA%\com.vorbixstudios.clipper\data`), and **Settings → Storage** can move them later, copying
+everything to the new folder and then offering to delete the old one. The choice is stored in
+`%APPDATA%\com.vorbixstudios.clipper\data_dir.txt`; `VORBIX_DATA` overrides it.
+Installing a newer version installs over the old one and keeps all data; the app also offers updates itself.
 NVIDIA's CUDA libraries (~2 GB) aren't in the installer: on an NVIDIA PC, Settings offers a one-time
 **GPU pack** download that makes transcription several times faster.
 

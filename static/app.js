@@ -662,6 +662,7 @@ async function settingsPage() {
     <div class="card mb"><h3>Trending topics</h3><div class="muted small mb">Comma-separated topics used for the Trend part of the Virality Score. Leave empty to use the built-in list.</div>
       <textarea id="tr" rows="3" style="width:100%">${esc(META.trends)}</textarea><button class="btn mt" id="ts">Save</button></div>
     <div class="card mb"><h3>Storage</h3>
+      <div id="stf" class="mb"><div class="small muted">Checking storage…</div></div>
       <label class="row"><input type="checkbox" id="ss" ${META.save_space ? "checked" : ""}> <b>Save space</b></label>
       <div class="muted small mt">Once clips are found, keep only the minute of video either side of each clip (compressed${META.gpu_encode ? " on your GPU" : ""}) and delete the full download. A 6-hour stream drops from ~16 GB to ~1 GB. You can still edit and extend clips within that minute.</div>
       <div class="small mt">${META.space_saved > 0 ? `Saved so far: <b>${(META.space_saved / 1e9).toFixed(1)} GB</b>` : ""}</div></div>
@@ -696,6 +697,47 @@ async function settingsPage() {
     $("#gpkb").onclick = async () => { try { await api("/api/gpu-pack", { method: "POST" }); gpk(); } catch (e) { toast(e.message, true); } };
   };
   gpk();
+  const gb = (b) => b == null ? "?" : b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : Math.max(0, Math.round(b / 1e6)) + " MB";
+  const stf = async () => {
+    const el = $("#stf"); if (!el) return;
+    const s = await api("/api/storage");
+    const c = s.copy;
+    if (c.state === "copying") {
+      el.innerHTML = `<div class="small mb">Copying your files to <b>${esc(c.target)}</b>… ${Math.round(c.progress * 100)}%</div><div class="prog"><i style="width:${c.progress * 100}%"></i></div>
+        <div class="small muted mt">Don't add videos until it's done.</div>`;
+      timers.push(setTimeout(stf, 1500)); return;
+    }
+    const restart = s.pending ? `<div class="small mt" style="color:#fde68a">Close and reopen Vorbix Clipper to switch to <b>${esc(s.pending)}</b>.</div>` : "";
+    const failed = c.state === "failed" ? `<div class="small mt" style="color:#fca5a5">Copy failed: ${esc(c.error || "")}. Nothing was changed.</div>` : "";
+    const old = s.old ? `<div class="small mt">Your previous folder <b>${esc(s.old)}</b> (${gb(s.old_size)}) is still there. Everything was copied here, so you can <a href="#" id="stdel">delete it</a>.</div>` : "";
+    el.innerHTML = `<div class="small">Your videos, clips and AI model are stored in<br><b style="word-break:break-all">${esc(s.path)}</b></div>
+      <div class="small muted">Using ${gb(s.used)}${s.free != null ? `, ${gb(s.free)} free on that drive` : ""}.</div>
+      ${s.can_change ? `<div class="row mt"><button class="btn" id="stc">Change folder</button>${s.default && s.path !== s.default ? `<button class="btn" id="std">Use the default folder</button>` : ""}</div>` : `<div class="small muted mt">Set with the VORBIX_DATA environment variable.</div>`}
+      ${restart}${failed}${old}`;
+    if (el.querySelector("#stc")) el.querySelector("#stc").onclick = () => modal(`<h2 style="margin-top:0">Change storage folder</h2>
+      <div class="small muted mb">Type a folder path, for example on a bigger drive. It's created if it doesn't exist.</div>
+      <input id="stp" style="width:100%" placeholder="D:\\Vorbix Clipper" value="">
+      <label class="row small mt"><input type="checkbox" id="stcp" checked> Copy my projects, clips and AI model there (${gb(s.used)})</label>
+      <div class="small muted mt">Without copying, the new folder starts empty; your current files stay where they are and you can switch back.</div>
+      <div class="row mt" style="justify-content:flex-end"><button class="btn" id="stx">Cancel</button><button class="btn primary" id="sto">Change</button></div>`,
+      (box, close) => {
+        box.querySelector("#stx").onclick = close;
+        box.querySelector("#sto").onclick = async () => {
+          try { await api("/api/storage", { method: "POST", json: { path: box.querySelector("#stp").value, copy: box.querySelector("#stcp").checked } }); close(); stf(); }
+          catch (e) { toast(e.message, true); }
+        };
+      });
+    if (el.querySelector("#std")) el.querySelector("#std").onclick = async () => {
+      if (!confirm("Switch back to the default folder? Your current files stay where they are.")) return;
+      try { await api("/api/storage", { method: "POST", json: { default: true } }); stf(); } catch (e) { toast(e.message, true); }
+    };
+    if (el.querySelector("#stdel")) el.querySelector("#stdel").onclick = async (e) => {
+      e.preventDefault();
+      if (!confirm(`Permanently delete ${s.old} (${gb(s.old_size)})? This can't be undone.`)) return;
+      try { await api("/api/storage/delete-old", { method: "POST" }); toast("Old folder deleted"); stf(); } catch (err) { toast(err.message, true); }
+    };
+  };
+  stf();
   let pulling = false;
   const olc = async () => {
     const el = $("#olc"); if (!el) return;
