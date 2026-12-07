@@ -104,12 +104,15 @@ Return {{"clips":[{{"start_idx":int,"end_idx":int,"hook":int,"flow":int,"value":
     return complete_json(CLIP_SYSTEM, user, max_tokens=6000).get("clips", [])
 
 
-GRADE_SYSTEM = """You are a short-form video producer grading one clip cut from a longer video or livestream, to be
-posted as a vertical video on TikTok, YouTube Shorts and Instagram Reels. You only see its transcript.
-Grade 0-99, using the whole range (50 is an average clip, 80+ is rare):
-  hook: do the first words make a scroller stop?
-  value: is it funny, surprising, emotional, useful or a good story on its own, without the rest of the video?
+GRADE_SYSTEM = """You are a short-form video editor. You grade one clip cut from a longer video or livestream and
+write its post copy. You only see the transcript, which may mix the creator's voice with other voices (game
+characters, guests).
+Grade 0-99 and use the whole range: 20 is weak, 50 is average, 80+ is rare.
+  hook: do the first sentence or two make someone stop scrolling?
+  value: is it funny, surprising, emotional, useful or a good story on its own?
   trend: does it touch something people talk about online right now?
+Copy rules: write like a creator titling their own clip. Base everything only on what is actually said; never
+invent people, events or details. Don't use the words gamer, gaming, clip, hook, viral, moment or content.
 Reply with JSON only."""
 
 
@@ -118,9 +121,28 @@ def grade_clip(transcript, genre="", user_prompt=""):
 \"\"\"{transcript}\"\"\"
 {('Genre: ' + genre + '.') if genre else ''}{(' The creator is looking for: ' + user_prompt) if user_prompt else ''}
 
-Return {{"hook":int,"value":int,"trend":int,"title":"catchy title under 70 chars, no quotes",
-"description":"1-2 sentence post caption","hashtags":["#tag", 5 of them],"reason":"one short line on why it works or doesn't"}}"""
+Return {{"hook":int,"value":int,"trend":int,
+"title":"short punchy title under 60 chars, may quote the best line, no hashtags",
+"description":"one sentence caption that teases what happens",
+"hashtags":["5 specific hashtags about the subject"],
+"reason":"one short line: what makes it work, or what holds it back"}}"""
     return complete_json(GRADE_SYSTEM, user, max_tokens=400)
+
+
+def warm_up():
+    """Start loading the local model in the background (e.g. while a video transcribes): the first load from
+    disk can take minutes, and grading waits for it otherwise."""
+    if engine_name() != "ollama":
+        return
+
+    def run():
+        try:
+            requests.post(f"{ollama_url()}/api/generate", json={"model": ollama_model(), "keep_alive": "30m"},
+                          timeout=900)
+        except Exception:
+            pass
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def rewrite_copy(text, kind):

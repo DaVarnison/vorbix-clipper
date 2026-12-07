@@ -81,6 +81,7 @@ def process(pid):
         _set(pid, proxy_path=proxy, thumb_path=thumb, progress=0.25)
 
         _set(pid, "transcribe", 0.27)
+        llm.warm_up()  # load the local AI model (if one is on) while transcription runs
         wav = ingest.extract_audio(src, os.path.join(d, "audio.wav"), tf[0] if tf else None, tf[1] if tf else None)
         sidecar = opts.get("sidecar")
         res, engine = transcribe.transcribe(wav, p["language"], sidecar,

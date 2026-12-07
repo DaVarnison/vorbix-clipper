@@ -683,12 +683,16 @@ def llm_clips(words, duration, length_key="auto", max_clips=None, timeframe=None
 
 def llm_grade(clips, words, genre="", prompt="", progress_cb=None):
     """Local-model pass over the heuristic's picks (see llm.py): the model grades each clip's hook, value and
-    trend from its transcript and writes the title, caption and hashtags. Grades are averaged with the
-    heuristic's, which also hear the audio and see chat, so neither decides alone; flow stays measured.
-    Clips the model fails on keep their heuristic values. Raises if the model can't be reached at all."""
+    trend from its transcript and writes the title, caption and hashtags.
+    Small models grade with a strong bias (one rated nearly every hook ~40 and every value ~90), so only how far
+    the model rates a clip above or below its own average for this video counts: half that difference, capped at
+    LLM_NUDGE points per criterion, nudges the heuristic's grade. The heuristic, which also hears the audio and
+    sees chat, stays the base; flow stays measured. Clips the model fails on keep their heuristic values.
+    Raises if the model can't be reached at all."""
     import requests
     from engine import llm
     graded = 0
+    grades = {}
     for k, c in enumerate(clips):
         ws = [w["w"] for w in words if w["s"] >= c["start"] - 0.01 and w["e"] <= c["end"] + 0.01]
         if len(ws) > 420:  # keep the prompt inside a small context window: the opening matters most
@@ -702,14 +706,13 @@ def llm_grade(clips, words, genre="", prompt="", progress_cb=None):
         except Exception:
             continue  # one unreadable reply: keep this clip's heuristic values
         graded += 1
-        br = dict(c["breakdown"])
+        nums = {}
         for key in ("hook", "value", "trend"):
             try:
-                br[key] = _clamp((br[key] + float(g[key])) / 2)
+                nums[key] = max(0.0, min(99.0, float(g[key])))
             except (KeyError, TypeError, ValueError):
                 pass
-        c["breakdown"] = br
-        c["score"] = _virality(br)
+        grades[id(c)] = nums
         title = str(g.get("title") or "").strip().strip('"')
         if title:
             c["title"] = title[:90]
@@ -725,8 +728,24 @@ def llm_grade(clips, words, genre="", prompt="", progress_cb=None):
             c["reason"] = lead + why[0].upper() + why[1:]
         if progress_cb:
             progress_cb((k + 1) / len(clips))
+    for key in ("hook", "value", "trend"):
+        vals = [g[key] for g in grades.values() if key in g]
+        if len(vals) < 2:
+            continue  # nothing to compare against
+        mean = sum(vals) / len(vals)
+        for c in clips:
+            g = grades.get(id(c), {})
+            if key in g:
+                nudge = max(-LLM_NUDGE, min(LLM_NUDGE, (g[key] - mean) / 2))
+                c["breakdown"] = dict(c["breakdown"], **{key: _clamp(c["breakdown"][key] + nudge)})
+    for c in clips:
+        if id(c) in grades:
+            c["score"] = _virality(c["breakdown"])
     clips.sort(key=lambda c: -c["score"])
     return graded
+
+
+LLM_NUDGE = 10
 
 
 def keyword_flags(words, i0, i1, kws):
