@@ -111,7 +111,9 @@ jobs:
           path: out/*
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # publish whatever built: GitHub's Mac runners are sometimes unavailable for hours, and Windows shouldn't wait.
+    # Re-running the failed Mac job later also re-runs this, which adds the Mac files and updates latest.json.
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result != 'cancelled'
     needs: build
     runs-on: ubuntu-latest
     steps:
