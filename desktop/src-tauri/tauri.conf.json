@@ -12,8 +12,16 @@
       "csp": null
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg3RjNENDFCMDQ1MkJBQTEKUldTaHVsSUVHOVR6aDduYnQ3Sm1jTGVGOS9aZEQzY3NKYjEyZE1vZ21hWHlzTXk1TmxIVXJpazEK",
+      "endpoints": ["https://github.com/DaVarnison/vorbix-clipper/releases/latest/download/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
+  },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "publisher": "Vorbix Studios",
     "shortDescription": "Turn long videos into short clips",

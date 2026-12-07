@@ -59,7 +59,7 @@ def send_now(title, body, targets=None):
 
 
 def send(title, body, failure=False):
-    """Fire and forget from the pipeline: never blocks or breaks processing."""
+    """Fire and forget (videos finishing or failing, new app versions): never blocks or breaks anything."""
     if not urls() or (failure and not on_failure()):
         return
 

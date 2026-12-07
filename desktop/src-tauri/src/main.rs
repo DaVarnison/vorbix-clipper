@@ -112,6 +112,93 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn stop_engine(handle: &tauri::AppHandle) {
+    if let Some(state) = handle.try_state::<Engine>() {
+        if let Some(mut child) = state.0.lock().unwrap().take() {
+            kill_tree(&mut child);
+        }
+    }
+}
+
+/// A full-window note over the web UI while an update downloads (the engine page can't show it: it's stopping).
+fn update_overlay(window: &tauri::WebviewWindow, text: &str) {
+    let js = format!(
+        "(()=>{{let d=document.getElementById('vxupd');if(!d){{d=document.createElement('div');d.id='vxupd';\
+         d.style.cssText='position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;\
+         background:rgba(8,12,28,.92);color:#e8ecff;font:600 18px system-ui,sans-serif';document.body.appendChild(d)}}\
+         d.textContent={:?}}})()",
+        text
+    );
+    let _ = window.eval(&js);
+}
+
+/// Look for a newer release (signed by our key, see plugins.updater in tauri.conf.json) and offer to install it.
+fn check_for_update(handle: tauri::AppHandle, window: tauri::WebviewWindow) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use tauri_plugin_updater::UpdaterExt;
+    tauri::async_runtime::spawn(async move {
+        let Ok(updater) = handle.updater() else { return };
+        let update = match updater.check().await {
+            Ok(Some(u)) => u,
+            _ => return, // up to date, offline, or no release yet
+        };
+        let notes: String = update.body.clone().unwrap_or_default().chars().take(600).collect();
+        let msg = format!(
+            "Vorbix Clipper {} is available (you have {}).{}\n\nUpdate now? It takes a minute, then the app restarts. \
+             Your projects, clips and settings are kept.",
+            update.version,
+            update.current_version,
+            if notes.trim().is_empty() { String::new() } else { format!("\n\n{}", notes.trim()) }
+        );
+        let h = handle.clone();
+        let yes = tauri::async_runtime::spawn_blocking(move || {
+            h.dialog()
+                .message(msg)
+                .title("Update available")
+                .kind(MessageDialogKind::Info)
+                .buttons(MessageDialogButtons::OkCancelCustom("Update now".into(), "Later".into()))
+                .blocking_show()
+        })
+        .await
+        .unwrap_or(false);
+        if !yes {
+            return;
+        }
+        let mut got: usize = 0;
+        let w = window.clone();
+        let result = update
+            .download(
+                move |chunk, total| {
+                    got += chunk;
+                    let pct = total.map(|t| got as f64 * 100.0 / t as f64).unwrap_or(0.0);
+                    update_overlay(&w, &format!("Downloading the update… {pct:.0}%"));
+                },
+                || {},
+            )
+            .await;
+        match result {
+            Ok(bytes) => {
+                update_overlay(&window, "Installing the update…");
+                stop_engine(&handle); // Windows can't replace the engine's files while it runs
+                if let Err(e) = update.install(bytes) {
+                    show_error(&window, &format!("The update couldn't be installed: {e}. Reopen the app to try again."));
+                    return;
+                }
+                handle.restart();
+            }
+            Err(e) => {
+                let _ = window.eval("document.getElementById('vxupd')?.remove()");
+                let h = handle.clone();
+                let text = format!("The update couldn't be downloaded: {e}\n\nYou'll be asked again next time you open the app.");
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    h.dialog().message(text).title("Update").kind(MessageDialogKind::Warning).blocking_show()
+                })
+                .await;
+            }
+        }
+    });
+}
+
 fn show_error(window: &tauri::WebviewWindow, text: &str) {
     // {:?} gives a double-quoted, escaped string, which is also a valid JS string literal here
     let _ = window.eval(&format!("showError({:?})", text));
@@ -143,6 +230,7 @@ fn start_engine(app: &tauri::AppHandle, port: u16) -> Result<(Child, PathBuf), S
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
         .env("VORBIX_DESKTOP", "1")
+        .env("VORBIX_VERSION", app.package_info().version.to_string())
         .current_dir(&engine_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
@@ -165,6 +253,8 @@ fn start_engine(app: &tauri::AppHandle, port: u16) -> Result<(Child, PathBuf), S
 
 fn main() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -188,6 +278,8 @@ fn main() {
                                     }
                                     Err(e) => show_error(&window, &e.to_string()),
                                 }
+                                thread::sleep(Duration::from_secs(3)); // let the page load first
+                                check_for_update(handle.clone(), window.clone());
                                 return;
                             }
                             {
@@ -225,11 +317,7 @@ fn main() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
-            if let Some(state) = handle.try_state::<Engine>() {
-                if let Some(mut child) = state.0.lock().unwrap().take() {
-                    kill_tree(&mut child);
-                }
-            }
+            stop_engine(handle);
         }
     });
 }

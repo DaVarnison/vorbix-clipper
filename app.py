@@ -13,7 +13,7 @@ from werkzeug.utils import secure_filename
 import db
 import worker
 from engine import (analyze, broll, captions, gpu, gpupack, ingest, llm, localai, notify, plans, reframe, render,
-                    social, transcribe)
+                    social, transcribe, updates)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=None)
@@ -689,6 +689,7 @@ PIPE = worker.PipelineWorker()
 
 def start_background():
     localai.on_boot()
+    updates.start(os.environ.get("VORBIX_VERSION"))  # desktop app only: ping notification links on new versions
     PIPE.start()
     social.Scheduler(worker.ensure_render, public_url_for).start()
 

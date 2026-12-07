@@ -1,6 +1,11 @@
 # Builds the desktop app for Windows (NSIS installer) and macOS (Apple Silicon .dmg).
-# Runs on demand (Actions tab > "Desktop app" > Run workflow) and on version tags like v0.1.0,
-# which also publish the files as a GitHub Release.
+# Runs on demand (Actions tab > "Desktop app" > Run workflow) and on version tags like v0.2.0.
+# A tag also publishes a GitHub Release with the installers plus the signed update files and latest.json that
+# installed apps check on startup (plugins.updater in desktop/src-tauri/tauri.conf.json), and, if the
+# DISCORD_WEBHOOK secret is set, announces the release in that Discord channel.
+#
+# Secrets: TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (the update signing key; without them
+# the build still works but makes no update files), DISCORD_WEBHOOK (optional).
 name: Desktop app
 
 on:
@@ -18,9 +23,9 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            bundle: nsis
+            bundles: nsis
           - os: macos-latest   # Apple Silicon
-            bundle: dmg
+            bundles: app,dmg   # the .app bundle is what Mac updates replace
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -75,19 +80,92 @@ jobs:
 
       - name: Build the app
         working-directory: desktop/src-tauri
-        run: npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundle }}
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::No update signing key secret: building without update files"
+            npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          else
+            npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }}
+          fi
+
+      - name: Collect files
+        shell: bash
+        run: |
+          mkdir out
+          b=desktop/src-tauri/target/release/bundle
+          cp $b/nsis/*.exe $b/nsis/*.exe.sig out/ 2>/dev/null || true
+          cp $b/dmg/*.dmg out/ 2>/dev/null || true
+          # Mac update package; spaces in the name don't survive release asset URLs
+          for f in $b/macos/*.app.tar.gz $b/macos/*.app.tar.gz.sig; do
+            [ -e "$f" ] && cp "$f" "out/$(basename "$f" | tr ' ' '_')"
+          done
+          ls -la out
 
       - uses: actions/upload-artifact@v4
         with:
           name: vorbix-clipper-${{ runner.os }}
-          path: |
-            desktop/src-tauri/target/release/bundle/nsis/*.exe
-            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          path: out/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Write latest.json for the in-app updater
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd files
+          python3 - <<'PY'
+          import glob, json, os, urllib.parse, datetime
+          tag, repo = os.environ["TAG"], os.environ["REPO"]
+          base = f"https://github.com/{repo}/releases/download/{tag}/"
+          plats = {}
+          for target, pattern in (("windows-x86_64", "*-setup.exe"), ("darwin-aarch64", "*.app.tar.gz")):
+              files = [f for f in glob.glob(pattern) if os.path.exists(f + ".sig")]
+              if files:
+                  f = files[0]
+                  # GitHub turns spaces in asset names into dots
+                  plats[target] = {"signature": open(f + ".sig").read().strip(),
+                                   "url": base + urllib.parse.quote(f.replace(" ", "."))}
+          if not plats:
+              raise SystemExit("No signed update files: set the TAURI_SIGNING_PRIVATE_KEY secrets")
+          json.dump({"version": tag.lstrip("v"), "notes": f"See https://github.com/{repo}/releases/tag/{tag}",
+                     "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                     "platforms": plats}, open("latest.json", "w"), indent=2)
+          print(open("latest.json").read())
+          PY
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            desktop/src-tauri/target/release/bundle/nsis/*.exe
-            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          generate_release_notes: true
+          files: files/*
+
+      - name: Announce on Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        if: env.DISCORD_WEBHOOK != ''
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          tag, repo = os.environ["TAG"], os.environ["REPO"]
+          msg = (f"**Vorbix Clipper {tag} is out!** Open the app and it will offer to update, "
+                 f"or download it here: https://github.com/{repo}/releases/tag/{tag}")
+          req = urllib.request.Request(os.environ["DISCORD_WEBHOOK"], data=json.dumps({"content": msg}).encode(),
+                                       headers={"Content-Type": "application/json", "User-Agent": "vorbix-release"})
+          urllib.request.urlopen(req, timeout=30)
+          PY
