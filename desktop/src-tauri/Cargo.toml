@@ -1,6 +1,6 @@
 [package]
 name = "vorbix-clipper"
-version = "0.2.0"
+version = "0.2.1"
 description = "Vorbix Clipper: turn long videos into short clips"
 authors = ["Vorbix Studios"]
 edition = "2021"
