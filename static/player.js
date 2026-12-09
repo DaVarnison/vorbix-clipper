@@ -43,6 +43,19 @@
     }
     return out;
   }
+  // manual framing (mirrors engine/reframe.py frame_rect / panel_aspects)
+  function frameRect(p, par, srcAr) {
+    let h = Math.max(0.05, Math.min(1, p.h ?? 1)), w = h * par / srcAr;
+    if (w > 1) { w = 1; h = w * srcAr / par; }
+    const x0 = Math.min(Math.max(0, (p.x ?? 0.5) - w / 2), 1 - w), y0 = Math.min(Math.max(0, (p.y ?? 0.5) - h / 2), 1 - h);
+    return [x0, y0, x0 + w, y0 + h];
+  }
+  function panelLayout(shot, cw, ch) {
+    // panels of a manual shot as output rects [y, height] plus their aspect
+    if ((shot.panels || []).length < 2) return [{ y: 0, h: ch, ar: cw / ch }];
+    const top = Math.min(0.75, Math.max(0.25, shot.top ?? 0.5)), th = ch * top;
+    return [{ y: 0, h: th, ar: cw / th }, { y: th, h: ch - th, ar: cw / (ch - th) }];
+  }
   const fmt = (t) => { t = Math.max(0, t); const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${m}:${String(s).padStart(2, "0")}`; };
 
   function mergedStyle(styles, brand, ovr) {
@@ -78,7 +91,7 @@
       el.querySelector(".pp").onclick = () => this.toggle();
       el.querySelector(".mute").onclick = (e) => { this.video.muted = !this.video.muted; e.target.textContent = this.video.muted ? "🔇" : "🔊"; };
       this.range.oninput = () => this.seek(this.range.value / 1000 * this.outDur);
-      this.stage.onclick = (e) => { if (e.target === this.canvas) this.toggle(); };
+      this.stage.onclick = (e) => { if (e.target === this.canvas && !this.skipClick) this.toggle(); this.skipClick = false; };
       this.video.addEventListener("loadeddata", () => { this.loadingEl.classList.add("hidden"); this.draw(); });
       this.video.addEventListener("seeked", () => this.draw());
       this._loop = this._loop.bind(this);
@@ -232,6 +245,16 @@
       const ctx = this.ctx, v = this.video, vw = v.videoWidth, vh = v.videoHeight;
       const outAr = cw / ch;
       let lay = shot.layout;
+      if (lay === "frame") {
+        const srcAr = vw / vh, pl = panelLayout(shot, cw, ch);
+        shot.panels.slice(0, 2).forEach((p, j) => {
+          const r = frameRect(p, pl[j].ar, srcAr);
+          ctx.drawImage(v, r[0] * vw, r[1] * vh, (r[2] - r[0]) * vw, (r[3] - r[1]) * vh, 0, pl[j].y, cw, pl[j].h);
+        });
+        if (pl.length > 1) { ctx.fillStyle = "rgba(0,0,0,.8)"; ctx.fillRect(0, pl[1].y - 2, cw, 4); }
+        if (this.onFrameDraw) this.onFrameDraw(shot, pl, cw, ch);
+        return;
+      }
       if (this.aspect === "16:9" && vw / vh >= 1.7) lay = (this.d.clip.edits.layout === "fit") ? "fit" : "fill";
       if (lay === "fill") {
         const cropW = Math.min(vw, vh * outAr), cropH = cropW < vw ? vh : Math.min(vh, vw / outAr);
@@ -307,5 +330,5 @@
   }
 
   window.ClipPlayer = ClipPlayer;
-  window.VX = { chunk, mapTime, unmapTime, mapInterval, fmt, mergedStyle };
+  window.VX = { chunk, mapTime, unmapTime, mapInterval, fmt, mergedStyle, frameRect, panelLayout };
 })();

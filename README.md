@@ -124,6 +124,13 @@ You can also upload an `.srt`, `.vtt` or `.txt` transcript with a video; it's us
   Fit (blurred background), Split (two speakers stacked) and Auto (picks per scene). Aspect ratios are 9:16, 1:1
   and 16:9. For streams, Auto detects a facecam (a small face that stays put near an edge) and the moving gameplay
   region, and stacks the facecam window above the gameplay.
+  Gameplay (the Gaming genre, or footage where most of the frame keeps moving) is framed the way creators frame
+  shorts: the facecam stacked on top of the middle of the game, or the middle of the game held steady, never
+  following in-game faces.
+- **Framing (editor):** switch a clip to your own framing to hold one steady shot. Drag the picture to move it,
+  scroll or use the sliders to zoom, pick one picture or two stacked (each half moved and zoomed on its own, with
+  an adjustable split), and cut the clip into sections to change the framing partway through. It's stored as crop
+  centre and zoom, so it survives aspect-ratio changes and trims; "Back to Auto Reframe" undoes it.
 - **Captions:** word-by-word animated captions rendered by libass. Seven styles: Karaoke, Bold Pop, Highlight Box,
   Neon, Bounce, Minimal and Classic Subtitle. You can change the font, colours, size and position, turn on keyword
   highlighting and auto emoji, and fix individual words.

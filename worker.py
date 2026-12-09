@@ -397,7 +397,7 @@ def do_render(clip_id, quality="1080p"):
         out, dur = render.render_clip(src, p["width"], p["height"], words, clip, edits, brand, faces, wd,
                                       quality, plan["watermark"], files, brand.get("_logo"),
                                       lambda f: db.update("clips", clip_id, render_progress=round(f, 3)),
-                                      src_offset=off)
+                                      src_offset=off, genre=db.jload(p["options"], {}).get("genre", ""))
         db.update("clips", clip_id, render_status="done", render_path=out, render_progress=1.0,
                   updated_at=time.time())
         return out

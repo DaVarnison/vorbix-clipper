@@ -389,7 +389,13 @@ def _editor_payload(cid):
     brand = worker.brand_for_clip(c)
     aspect = edits.get("aspect") or brand.get("aspect", "9:16")
     layout = edits.get("layout") or brand.get("layout", "auto")
-    shots = edits.get("camera") or reframe.plan_camera(faces, start, end, aspect, layout, p["width"] / p["height"])
+    shots = edits.get("camera")
+    manual = reframe.is_manual(shots)
+    if manual:
+        shots = reframe.clean_manual(shots, start, end)
+    if not shots:
+        shots = reframe.plan_camera(faces, start, end, aspect, layout, p["width"] / p["height"],
+                                    db.jload(p["options"], {}).get("genre", ""))
     lo = next((i for i, w in enumerate(words) if w["s"] >= start - 60), 0)
     hi = next((i for i, w in enumerate(words) if w["s"] > end + 60), len(words))
     i0, i1 = render.clip_word_range(words, start, end)
@@ -399,7 +405,7 @@ def _editor_payload(cid):
         "clip": _clip_out(c), "project": _project_out(p), "proxy": {"url": purl, "offset": poff},
         "words": [dict(w, i=i) for i, w in enumerate(words[lo:hi], lo)], "i0": i0, "i1": i1,
         "segments": segs, "out_words": out_words, "out_duration": render.seg_duration(segs),
-        "shots": shots, "brand": brand, "logo": f"/api/brand-kits/{brand['_id']}/logo" if logo else None,
+        "shots": shots, "manual_framing": manual, "brand": brand, "logo": f"/api/brand-kits/{brand['_id']}/logo" if logo else None,
         "src": {"w": p["width"], "h": p["height"], "duration": p["duration"]},
         "fillers": [i for i in range(i0, i1 + 1) if analyze.is_filler(words, i)],
         "plan": plans.summary(),
@@ -426,9 +432,15 @@ def patch_clip(cid):
     if "edits" in body:
         edits = db.jload(c["edits"], {})
         new = body["edits"]
-        # camera plan depends on layout/aspect/boundaries; drop a stale manual plan
-        if any(k in new for k in ("layout", "aspect", "start", "end")) and "camera" not in new:
-            edits.pop("camera", None)
+        # an auto camera plan depends on layout/aspect/boundaries, so drop a stale one; manual framing
+        # (editor > Framing) is stored as crop centres and zoom, so it survives aspect and trim changes
+        if "camera" not in new:
+            keep = reframe.is_manual(edits.get("camera")) and "layout" not in new
+            if not keep and any(k in new for k in ("layout", "aspect", "start", "end")):
+                edits.pop("camera", None)
+        elif new["camera"]:
+            st, en = float(new.get("start", edits.get("start", c["start"]))), float(new.get("end", edits.get("end", c["end"])))
+            new["camera"] = reframe.clean_manual(new["camera"], st, en) or None
         edits.update(new)
         edits = {k: v for k, v in edits.items() if v is not None}
         kw["edits"] = json.dumps(edits)

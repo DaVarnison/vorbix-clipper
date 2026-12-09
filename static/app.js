@@ -324,9 +324,9 @@ async function editor(id) {
     <div class="center-col"><div id="pl"></div>
       <input class="titlebox" id="title"><div class="row wrap" style="justify-content:center">
       <div class="seg" id="asp">${["9:16", "1:1", "16:9"].map((a) => `<button data-v="${a}">${a}</button>`).join("")}</div>
-      <div class="seg" id="lay">${[["auto", "Auto"], ["fill", "Fill"], ["fit", "Fit"], ["split", "Split"]].map(([k, l]) => `<button data-v="${k}">${l}</button>`).join("")}</div></div>
+      <div class="seg" id="lay">${[["auto", "Auto"], ["fill", "Fill"], ["fit", "Fit"], ["split", "Split"]].map(([k, l]) => `<button data-v="${k}">${l}</button>`).join("")}<button id="laycus" title="Your own framing (Framing tab)">Custom</button></div></div>
       <div class="row small"><div class="score ${scoreCls(d.clip.score)}" style="min-width:54px;padding:3px"><b style="font-size:18px">${d.clip.score}</b></div><span class="muted">${esc(d.clip.reason)}</span></div></div>
-    <div class="panel"><div class="tabs" id="tabs">${[["captions", "Captions"], ["brand", "Brand"], ["broll", "B-roll"], ["text", "Text"], ["export", "Export"]].map(([k, l]) => `<button data-t="${k}">${l}</button>`).join("")}</div><div id="side"></div></div></div>`;
+    <div class="panel"><div class="tabs" id="tabs">${[["captions", "Captions"], ["framing", "Framing"], ["brand", "Brand"], ["broll", "B-roll"], ["text", "Text"], ["export", "Export"]].map(([k, l]) => `<button data-t="${k}">${l}</button>`).join("")}</div><div id="side"></div></div></div>`;
   const pl = new ClipPlayer($("#pl"), { width: 360, maxHeight: Math.max(380, window.innerHeight - 260), styles: META.caption_styles, emojiMap: META.emoji_map, onTime: (o, src) => markNow(src) });
   players.push(pl);
   pl.setData(d);
@@ -334,7 +334,7 @@ async function editor(id) {
   const save = (patch, now) => {
     Object.assign(d.clip.edits, patch.edits || {});
     clearTimeout(saveT);
-    const go = async () => { d = await api("/api/clips/" + id, { method: "PATCH", json: patch }); pl.setData(d); drawTranscript(); if (tab !== "text") drawSide(); };
+    const go = async () => { d = await api("/api/clips/" + id, { method: "PATCH", json: patch }); pl.setData(d); drawTranscript(); segSync(); if (tab !== "text") drawSide(); };
     if (now) return go(); saveT = setTimeout(go, 250);
   };
   // ---- transcript
@@ -406,11 +406,75 @@ async function editor(id) {
   $("#title").oninput = (e) => { d.clip.title = e.target.value; clearTimeout(saveT); saveT = setTimeout(async () => { d = await api("/api/clips/" + id, { method: "PATCH", json: { title: d.clip.title } }); pl.setData(d); }, 500); };
   const segSync = () => {
     $$("#asp button").forEach((b) => b.classList.toggle("on", b.dataset.v === (E().aspect || d.brand.aspect)));
-    $$("#lay button").forEach((b) => b.classList.toggle("on", b.dataset.v === (E().layout || d.brand.layout)));
+    $$("#lay button[data-v]").forEach((b) => b.classList.toggle("on", !d.manual_framing && b.dataset.v === (E().layout || d.brand.layout)));
+    $("#laycus").classList.toggle("on", !!d.manual_framing);
   };
   $$("#asp button").forEach((b) => b.onclick = async () => { await save({ edits: { aspect: b.dataset.v } }, true); segSync(); });
-  $$("#lay button").forEach((b) => b.onclick = async () => { await save({ edits: { layout: b.dataset.v } }, true); segSync(); });
+  $$("#lay button[data-v]").forEach((b) => b.onclick = async () => { await save({ edits: { layout: b.dataset.v } }, true); segSync(); });
+  $("#laycus").onclick = async () => {
+    tab = "framing";
+    if (!d.manual_framing) await startOwnFraming(); else drawSide();
+    $("#side").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
   segSync();
+  // ---- manual framing (Framing tab): shots {t0, t1, layout: "frame", panels: [{x, y, h}], top}
+  const curShot = () => { const t = pl.vt; const k = d.shots.findIndex((s) => t >= s.t0 - 0.01 && t < s.t1); return k < 0 ? d.shots.length - 1 : k; };
+  function toFrame(s) {
+    // start manual framing from an Auto Reframe shot
+    const mid = (r) => ({ x: (r[0] + r[2]) / 2, y: (r[1] + r[3]) / 2, h: r[3] - r[1] });
+    if (s.layout === "stream" && s.cam && s.game) return { layout: "frame", panels: [mid(s.cam), mid(s.game)], top: s.top || 0.4 };
+    if (s.layout === "split") {
+      const h = Math.min(1, Math.max(0.4, (s.fh || 0.3) * 3.4));
+      return { layout: "frame", panels: [{ x: s.x, y: (s.y ?? 0.4) + h * 0.08, h }, { x: s.x2 ?? s.x, y: (s.y2 ?? s.y ?? 0.4) + h * 0.08, h }], top: 0.5 };
+    }
+    return { layout: "frame", panels: [{ x: s.layout === "fill" ? s.x : 0.5, y: 0.5, h: 1 }], top: 0.5 };
+  }
+  const startOwnFraming = () => save({ edits: { camera: [Object.assign(toFrame(pl.shotAt(pl.vt)), { t0: E().start ?? d.clip.start, t1: E().end ?? d.clip.end })] } }, true);
+  let frameT = null;
+  function saveFrames(now) {
+    clearTimeout(frameT);
+    const go = () => save({ edits: { camera: d.shots.map((s) => ({ t0: s.t0, t1: s.t1, layout: "frame", panels: s.panels, top: s.top })) } }, true);
+    if (now) go(); else frameT = setTimeout(go, 300);
+  }
+  // drag to move, scroll to zoom, on the preview while the Framing tab is open
+  let drag = null;
+  const framingOn = () => tab === "framing" && d.manual_framing;
+  const hit = (e) => {
+    const r = pl.canvas.getBoundingClientRect(), k = pl.canvas.width / r.width;
+    const cy = (e.clientY - r.top) * k, sh = d.shots[curShot()], lay = VX.panelLayout(sh, pl.canvas.width, pl.canvas.height);
+    const j = lay.length > 1 && cy >= lay[1].y ? 1 : 0;
+    return { sh, j, lay: lay[j], k };
+  };
+  pl.canvas.addEventListener("pointerdown", (e) => {
+    if (!framingOn()) return;
+    const h = hit(e); drag = Object.assign(h, { x: e.clientX, y: e.clientY, moved: false });
+    pl.canvas.setPointerCapture(e.pointerId); pl.canvas.style.cursor = "grabbing";
+  });
+  pl.canvas.addEventListener("pointermove", (e) => {
+    if (!framingOn()) { pl.canvas.style.cursor = ""; return; }
+    if (!drag) { pl.canvas.style.cursor = "grab"; return; }
+    const v = pl.video, srcAr = v.videoWidth / v.videoHeight, p = drag.sh.panels[drag.j];
+    const r = VX.frameRect(p, drag.lay.ar, srcAr), w = r[2] - r[0], h = r[3] - r[1];
+    const dx = (e.clientX - drag.x) * drag.k, dy = (e.clientY - drag.y) * drag.k;
+    if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+    // dragging the picture right shows more of the left: the crop centre moves the other way
+    p.x = Math.min(1 - w / 2, Math.max(w / 2, (r[0] + r[2]) / 2 - dx / pl.canvas.width * w));
+    p.y = Math.min(1 - h / 2, Math.max(h / 2, (r[1] + r[3]) / 2 - dy / drag.lay.h * h));
+    drag.x = e.clientX; drag.y = e.clientY; pl.draw();
+  });
+  pl.canvas.addEventListener("pointerup", () => {
+    if (!drag) return;
+    if (drag.moved) { pl.skipClick = true; saveFrames(); }
+    drag = null; pl.canvas.style.cursor = "grab";
+  });
+  pl.canvas.addEventListener("wheel", (e) => {
+    if (!framingOn()) return;
+    e.preventDefault();
+    const h = hit(e), p = h.sh.panels[h.j];
+    p.h = Math.min(1, Math.max(1 / 6, p.h * (e.deltaY > 0 ? 1.08 : 1 / 1.08)));
+    pl.draw(); saveFrames();
+    const r = $(`.fz[data-j="${h.j}"]`); if (r) { r.value = Math.round(100 / p.h); r.previousElementSibling.querySelector("b").textContent = r.value + "%"; }
+  }, { passive: false });
   // ---- side panel
   $$("#tabs button").forEach((b) => b.onclick = () => { tab = b.dataset.t; drawSide(); });
   function drawSide() {
@@ -455,6 +519,55 @@ async function editor(id) {
       $("#hl").onchange = (e) => save({ edits: { headline: e.target.checked } }, true);
       $("#ht").oninput = (e) => save({ edits: { headline_text: e.target.value || null } });
       $("#ea").onchange = (e) => save({ edits: { enhance_audio: e.target.checked } });
+    } else if (tab === "framing") {
+      const start = E().start ?? d.clip.start;
+      if (!d.manual_framing) {
+        el.innerHTML = `<div class="small muted mb">Auto Reframe picks the framing and can move between people. To hold one steady shot and choose what's shown yourself, switch to your own framing.</div>
+          <div class="small muted mb">Right now: ${d.shots.map((s) => `${VX.fmt(s.t0 - start)}–${VX.fmt(s.t1 - start)} ${s.layout}`).join(" · ")}</div>
+          <button class="btn" id="fmgo">Use my own framing</button>
+          <div class="small muted mt">It starts from what's on screen at the playhead, held for the whole clip.</div>`;
+        $("#fmgo").onclick = () => startOwnFraming();
+        return;
+      }
+      const i = curShot(), sh = d.shots[i], two = sh.panels.length > 1;
+      const zoom = (p) => Math.round(100 / p.h);
+      el.innerHTML = `<div class="small muted mb">Drag the picture in the preview to move it. Scroll on it (or use the sliders) to zoom.${two ? " Each half moves on its own." : ""}</div>
+        <div class="field"><span>Layout${d.shots.length > 1 ? ` for section ${i + 1}` : ""}</span><div class="seg"><button data-n="1" class="${two ? "" : "on"}">One picture</button><button data-n="2" class="${two ? "on" : ""}">Stacked (two)</button></div></div>
+        ${sh.panels.map((p, j) => `<div class="field"><span>${two ? (j ? "Bottom" : "Top") + " zoom" : "Zoom"} <b>${zoom(p)}%</b></span><input type="range" class="fz" data-j="${j}" min="100" max="600" value="${zoom(p)}"></div>`).join("")}
+        ${two ? `<div class="field"><span>Top size <b>${Math.round(sh.top * 100)}%</b></span><input type="range" id="ftop" min="25" max="75" value="${Math.round(sh.top * 100)}"></div>
+          <button class="btn small mb" id="fswap">⇅ Swap top and bottom</button>` : ""}
+        <h3 class="mt">Sections</h3>
+        <div class="small muted mb">Cut the clip into sections to change the framing partway through.</div>
+        <div class="sections">${d.shots.map((s, k) => `<button class="btn small ${k === i ? "" : "ghost"}" data-k="${k}">${k + 1}: ${VX.fmt(VX.mapTime(d.segments, s.t0))}–${VX.fmt(VX.mapTime(d.segments, s.t1))}${s.panels.length > 1 ? " ⇅" : ""}</button>`).join(" ")}</div>
+        <div class="row wrap mt"><button class="btn small" id="fcut">✂ Cut at playhead</button>${d.shots.length > 1 ? `<button class="btn small ghost" id="fjoin">Remove this section's cut</button>` : ""}</div>
+        <button class="btn small ghost mt" id="fauto">↺ Back to Auto Reframe</button>`;
+      $$(".seg button", el).forEach((b) => b.onclick = () => {
+        const n = +b.dataset.n; if (n === sh.panels.length) return;
+        if (n === 2) sh.panels = [Object.assign({}, sh.panels[0]), Object.assign({}, sh.panels[0], { y: Math.min(1, sh.panels[0].y + 0.2) })];
+        else sh.panels = sh.panels.slice(0, 1);
+        sh.top = sh.top ?? 0.5; saveFrames(true);
+      });
+      $$(".fz", el).forEach((r) => {
+        r.oninput = () => { sh.panels[+r.dataset.j].h = 100 / +r.value; r.previousElementSibling.querySelector("b").textContent = r.value + "%"; pl.draw(); };
+        r.onchange = () => saveFrames();
+      });
+      if (two) {
+        $("#ftop").oninput = (e) => { sh.top = e.target.value / 100; e.target.previousElementSibling.querySelector("b").textContent = e.target.value + "%"; pl.draw(); };
+        $("#ftop").onchange = () => saveFrames();
+        $("#fswap").onclick = () => { sh.panels.reverse(); sh.top = 1 - sh.top; saveFrames(true); };
+      }
+      $$(".sections button", el).forEach((b) => b.onclick = () => { pl.seek(VX.mapTime(d.segments, d.shots[+b.dataset.k].t0) + 0.05); drawSide(); });
+      $("#fcut").onclick = () => {
+        const t = pl.vt, k = d.shots.findIndex((s) => t > s.t0 + 0.3 && t < s.t1 - 0.3);
+        if (k < 0) return toast("Move the playhead away from the start or end of a section first", true);
+        const a = d.shots[k], b = JSON.parse(JSON.stringify(a));
+        a.t1 = b.t0 = t; d.shots.splice(k + 1, 0, b); saveFrames(true);
+      };
+      $("#fjoin") && ($("#fjoin").onclick = () => {
+        const k = Math.max(1, i);  // join this section into the one before it (the first joins the second)
+        d.shots[k - 1].t1 = d.shots[k].t1; d.shots.splice(k, 1); saveFrames(true);
+      });
+      $("#fauto").onclick = () => save({ edits: { camera: null } }, true);
     } else if (tab === "broll") {
       const pro = META.plan.plan.broll;
       const spots = E().broll || [];

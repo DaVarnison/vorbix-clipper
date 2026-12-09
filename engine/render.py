@@ -158,7 +158,7 @@ def _emoji_png(ch, dest, px):
 
 # ---------------------------------------------------------------- main
 def render_clip(src, src_w, src_h, words, clip, edits, brand, faces, workdir, quality="1080p",
-                watermark=False, broll_files=None, logo_path=None, progress_cb=None, src_offset=0.0):
+                watermark=False, broll_files=None, logo_path=None, progress_cb=None, src_offset=0.0, genre=""):
     os.makedirs(workdir, exist_ok=True)
     aspect = edits.get("aspect") or brand.get("aspect") or "9:16"
     layout = edits.get("layout") or brand.get("layout") or "auto"
@@ -191,15 +191,18 @@ def render_clip(src, src_w, src_h, words, clip, edits, brand, faces, workdir, qu
 
     # ---- camera plan (source time) mapped to output time
     shots = edits.get("camera")
+    manual = reframe.is_manual(shots)
+    if manual:
+        shots = reframe.clean_manual(shots, start, end)
     if not shots:
-        shots = reframe.plan_camera(faces or [], start, end, aspect, layout, src_w / src_h)
+        shots = reframe.plan_camera(faces or [], start, end, aspect, layout, src_w / src_h, genre)
     shot_out = []  # (a, b, layout, x, x2, shot)
     for sh in shots:
         for a, b in map_interval(segs, sh["t0"], sh["t1"]):
-            shot_out.append((a, b, sh["layout"], sh["x"], sh.get("x2"), sh))
+            shot_out.append((a, b, sh["layout"], sh.get("x", 0.5), sh.get("x2"), sh))
     if not shot_out:
         shot_out = [(0, dur, "fit" if layout in ("fit", "auto") else "fill", 0.5, None, {})]
-    if aspect == "16:9" and src_w / src_h >= 1.7:
+    if aspect == "16:9" and src_w / src_h >= 1.7 and not manual:
         shot_out = [(a, b, "fill", x, None, sh) for a, b, lay, x, x2, sh in shot_out]
         if layout == "fit":
             shot_out = [(a, b, "fit", x, None, sh) for a, b, lay, x, x2, sh in shot_out]
@@ -208,7 +211,15 @@ def render_clip(src, src_w, src_h, words, clip, edits, brand, faces, workdir, qu
 
     inputs = ["-i", cut]
     fg = []
-    n_split = 1 + ('fill' in used) + 2 * ('split' in used) + 2 * ('stream' in used)
+    frames = []  # manual shots: (shot, [output intervals])
+    for a, b, lay, x, x2, sh in shot_out:
+        if lay == "frame":
+            if frames and frames[-1][0] is sh:
+                frames[-1][1].append((a, b))
+            else:
+                frames.append((sh, [(a, b)]))
+    n_split = 1 + ('fill' in used) + 2 * ('split' in used) + 2 * ('stream' in used) + \
+        sum(len(sh["panels"]) for sh, _ in frames)
     fg.append(f"[0:v]split={n_split}" + "".join(f"[s{k}]" for k in range(n_split)))
     sidx = 0
     # Fit (also the base canvas): blurred cover background + whole frame fitted
@@ -279,6 +290,28 @@ def render_clip(src, src_w, src_h, words, clip, edits, brand, faces, workdir, qu
         fg.append(f"[{cur}][stream]overlay=0:0:enable='{en}'[astream]")
         cur = "astream"
         sidx += 2
+
+    for k, (sh, ints) in enumerate(frames):
+        # manual framing: each panel is a fixed crop, stacked top to bottom
+        ars, top = reframe.panel_aspects(sh, out_aspect)
+        hs = [int(H * top / 2) * 2] if len(ars) > 1 else []
+        hs.append(H - sum(hs))
+        labels = []
+        for j, (panel, par, ph) in enumerate(zip(sh["panels"], ars, hs)):
+            x0, y0, x1, y1 = reframe.frame_rect(panel, par, src_w / src_h)
+            pw_, ph_ = max(2, int((x1 - x0) * src_w / 2) * 2), max(2, int((y1 - y0) * src_h / 2) * 2)
+            px0, py0 = min(int(x0 * src_w / 2) * 2, src_w - pw_), min(int(y0 * src_h / 2) * 2, src_h - ph_)
+            fg.append(f"[s{sidx}]crop={pw_}:{ph_}:{px0}:{py0},scale={W}:{ph},setsar=1[fr{k}p{j}]")
+            labels.append(f"[fr{k}p{j}]")
+            sidx += 1
+        if len(labels) > 1:
+            fg.append(f"{''.join(labels)}vstack=inputs={len(labels)},"
+                      f"drawbox=x=0:y={hs[0] - 2}:w={W}:h=4:color=black@0.8:t=fill[fr{k}]")
+        else:
+            fg.append(f"{labels[0]}null[fr{k}]")
+        en = "+".join(f"between(t,{a:.3f},{b - 0.001:.3f})" for a, b in ints)
+        fg.append(f"[{cur}][fr{k}]overlay=0:0:enable='{en}'[afr{k}]")
+        cur = f"afr{k}"
 
     # ---- B-roll
     n_in = 1

@@ -261,14 +261,40 @@ def _tracks(samples):
     return centers
 
 
-def plan_camera(samples, t0, t1, aspect="9:16", layout="auto", src_aspect=16 / 9):
+def is_gameplay(samples, t1, genre=""):
+    """True for game footage: the genre says so, or (when the genre was left on auto-detect) most of the frame
+    keeps moving in most of the video's clips, which talking-head video doesn't do. Judged on the whole video,
+    since a menu or a quiet cutscene in one clip barely moves."""
+    g = (genre or "").strip().lower()
+    if g:
+        return g == "gaming"
+    big = [bool(s["live"]) and s["live"][0][4] >= 0.35 for s in samples if "live" in s]
+    return len(big) > 0 and sum(big) >= 0.5 * len(big)
+
+
+def _game_centre(samples, t1):
+    """Horizontal centre of the gameplay: the middle of the moving region when it's big (a game window that
+    doesn't fill the screen), else the middle of the frame. The player character is nearly always centred."""
+    lives = [s for s in samples if "live" in s and s["t"] <= t1]
+    if lives:
+        regions = max(lives, key=lambda s: s["t"])["live"]
+        if regions and regions[0][4] >= 0.3:
+            return round((regions[0][0] + regions[0][2]) / 2, 4)
+    return 0.5
+
+
+def plan_camera(samples, t0, t1, aspect="9:16", layout="auto", src_aspect=16 / 9, genre=""):
     """Build shots for [t0,t1] in source time.
-    Each shot: {t0,t1,layout:'fill'|'fit'|'split', x: crop centre (0..1), x2: second face for split}."""
+    Each shot: {t0,t1,layout:'fill'|'fit'|'split', x: crop centre (0..1), x2: second face for split}.
+    Gameplay is framed like creators do it: the facecam stacked on top of the middle of the game, or just the
+    middle of the game held steady when there's no facecam, never following in-game faces around."""
     st = stream_layout(samples, t0, t1, aspect, src_aspect)
     if st and layout in ("auto", "split", "stream"):
         return [dict(st, t0=t0, t1=t1)]
     if st and layout == "fill":  # hold on the gameplay instead of jumping between in-game faces
         return [{"t0": t0, "t1": t1, "layout": "fill", "x": st["x"], "x2": None}]
+    if layout in ("auto", "fill") and is_gameplay(samples, t1, genre):
+        return [{"t0": t0, "t1": t1, "layout": "fill", "x": _game_centre(samples, t1), "x2": None}]
     win = [s for s in samples if t0 - 0.5 <= s["t"] <= t1 + 0.5 and "live" not in s]
     centers = _tracks(win)
     if layout == "fit" or not centers:
@@ -349,8 +375,13 @@ def stream_layout(samples, t0, t1, aspect="9:16", src_aspect=16 / 9):
     if aspect not in ("9:16", "1:1"):
         return None
     win = [s for s in samples if t0 - 0.5 <= s["t"] <= t1 + 0.5 and "live" not in s]
-    cams = [f for f in anchored_faces(win) if f["h"] < 0.22 and
-            (f["x"] < 0.33 or f["x"] > 0.67 or f["y"] < 0.3 or f["y"] > 0.7)]
+    def corner_cams(fs):
+        return [f for f in fs if f["h"] < 0.22 and (f["x"] < 0.33 or f["x"] > 0.67 or f["y"] < 0.3 or f["y"] > 0.7)]
+    cams = corner_cams(anchored_faces(win))
+    if not cams:
+        # the streamer looks away or leans out of shot for part of the clip: a face that sits in the same corner
+        # spot a quarter of the time is still the facecam (in-game faces don't hold still in a corner)
+        cams = corner_cams(anchored_faces(win, min_presence=0.25))
     lives = [s for s in samples if "live" in s and s["t"] <= t1]
     if not cams or not lives:
         return None
@@ -405,3 +436,55 @@ def crop_x(center, src_w, src_h, out_aspect):
     cw = min(cw, src_w)
     x = int(center * src_w - cw / 2)
     return max(0, min(src_w - cw, x)), cw, ch
+
+
+# ---------------------------------------------------------------- manual framing (editor > Framing)
+# A manual shot is {"t0", "t1", "layout": "frame", "panels": [{"x", "y", "h"}, ...], "top": 0.5}: one panel fills the
+# frame, two are stacked (top panel gets `top` of the height). x, y are the crop centre and h the crop height, all
+# normalised to the source, so the framing survives aspect-ratio changes. Shared by the renderer and the API; the
+# browser preview (static/player.js) mirrors frame_rect.
+MAX_MANUAL_SHOTS = 24
+
+
+def frame_rect(panel, panel_aspect, src_aspect):
+    """[x0, y0, x1, y1] (normalised source) for a panel whose output is panel_aspect (w/h) wide."""
+    h = max(0.05, min(1.0, float(panel.get("h", 1.0))))
+    w = h * panel_aspect / src_aspect
+    if w > 1.0:
+        w = 1.0
+        h = w * src_aspect / panel_aspect
+    x0 = min(max(0.0, float(panel.get("x", 0.5)) - w / 2), 1.0 - w)
+    y0 = min(max(0.0, float(panel.get("y", 0.5)) - h / 2), 1.0 - h)
+    return [x0, y0, x0 + w, y0 + h]
+
+
+def panel_aspects(shot, out_aspect):
+    """Output aspect (w/h) of each panel of a manual shot, top to bottom, and the top panel's share of the height."""
+    if len(shot.get("panels") or []) < 2:
+        return [out_aspect], 1.0
+    top = min(0.75, max(0.25, float(shot.get("top", 0.5))))
+    return [out_aspect / top, out_aspect / (1 - top)], top
+
+
+def is_manual(shots):
+    return bool(shots) and all(s.get("layout") == "frame" for s in shots)
+
+
+def clean_manual(shots, start, end):
+    """Validate manual shots from the editor and make them cover [start, end] exactly, in order."""
+    out = []
+    for s in sorted(shots or [], key=lambda s: float(s.get("t0", 0)))[:MAX_MANUAL_SHOTS]:
+        panels = [{"x": round(min(1.0, max(0.0, float(p.get("x", 0.5)))), 4),
+                   "y": round(min(1.0, max(0.0, float(p.get("y", 0.5)))), 4),
+                   "h": round(min(1.0, max(0.05, float(p.get("h", 1.0)))), 4)} for p in (s.get("panels") or [])[:2]]
+        if not panels:
+            continue
+        out.append({"t0": float(s.get("t0", start)), "t1": float(s.get("t1", end)), "layout": "frame",
+                    "panels": panels, "top": round(min(0.75, max(0.25, float(s.get("top", 0.5)))), 3)})
+    out = [s for s in out if s["t1"] > start and s["t0"] < end] or out[:1]
+    if not out:
+        return []
+    for a, b in zip(out, out[1:]):
+        a["t1"] = b["t0"]
+    out[0]["t0"], out[-1]["t1"] = start, end
+    return [s for s in out if s["t1"] - s["t0"] > 0.05] or [dict(out[0], t0=start, t1=end)]
