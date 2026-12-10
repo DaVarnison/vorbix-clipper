@@ -56,6 +56,8 @@ def conn():
 def init():
     c = conn()
     c.executescript(SCHEMA)
+    if "title" not in [r[1] for r in c.execute("PRAGMA table_info(posts)")]:
+        c.execute("ALTER TABLE posts ADD COLUMN title TEXT")  # added in 0.2.4: post title separate from caption
     c.commit()
     if not get_setting("plan"):
         # New accounts start on a Pro trial, the way the product onboards new users.

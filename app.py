@@ -1,11 +1,15 @@
 """Vorbix Clipper - turn long videos into ranked, captioned, reframed short clips.
 Run:  python3 app.py   (then open http://localhost:8080)"""
+import base64
 import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
+import threading
 import time
+import webbrowser
 
 from flask import Flask, Response, abort, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
@@ -57,7 +61,7 @@ def meta():
         "emoji_map": analyze.EMOJI_MAP,
         "asr_backends": transcribe.available_backends(), "ai_engine": ("ollama: " + llm.ollama_model()) if llm.engine_name() == "ollama"
         else (llm.engine_name() or "heuristic"),
-        "platforms": social.PLATFORMS, "platform_fields": social.REQUIRED,
+        "platforms": social.PLATFORMS, "platform_fields": social.MANUAL, "connectable": social.CONNECTABLE,
         "pexels": bool(os.environ.get("PEXELS_API_KEY")), "emoji_render": bool(render.emoji_font()),
         "public_base_url": PUBLIC_BASE_URL, "plan": plans.summary(),
         "trends": db.get_setting("trends", ""),
@@ -650,8 +654,140 @@ def kit_logo_get(kid):
 # ------------------------------------------------------------------ social
 @app.get("/api/social/accounts")
 def accounts():
-    rows = db.q("SELECT id, platform, display_name, created_at FROM social_accounts ORDER BY platform")
+    rows = db.q("SELECT id, platform, display_name, credentials, created_at FROM social_accounts ORDER BY platform")
+    for r in rows:  # never send tokens to the page; just say when a sign-in runs out
+        c = db.jload(r.pop("credentials"), {})
+        r["expires_at"] = c.get("expires_at") if r["platform"] == "linkedin" else None
     return J(rows)
+
+
+# Connect button: the engine opens the platform sign-in (through the sign-in helper, social.AUTH_URL) in the
+# user's browser. The helper sends the tokens back to /oauth/done on this engine, tagged with a one-time nonce.
+CONNECTS = {}  # nonce -> {platform, created, status: waiting|choose|done|error, accounts, error, saved}
+CONNECT_TTL = 15 * 60
+_ID_KEYS = ("channel_id", "open_id", "page_id", "ig_user_id", "author_urn")
+
+
+def _save_account(platform, acct):
+    """Add a connected account, or update it if the same account was connected before (a reconnect)."""
+    creds = acct["credentials"]
+    key = next((k for k in _ID_KEYS if creds.get(k)), None)
+    for row in db.q("SELECT * FROM social_accounts WHERE platform=?", (platform,)):
+        old = db.jload(row["credentials"], {})
+        if (key and old.get(key) == creds[key]) or (not key and row["display_name"] == acct["display_name"]):
+            db.update("social_accounts", row["id"], credentials=json.dumps(creds), display_name=acct["display_name"])
+            return row["id"]
+    return db.insert("social_accounts", platform=platform, display_name=acct["display_name"],
+                     credentials=json.dumps(creds), created_at=time.time())
+
+
+def _connect(nonce):
+    for k in [k for k, v in CONNECTS.items() if v["created"] < time.time() - CONNECT_TTL]:
+        CONNECTS.pop(k, None)
+    return CONNECTS.get(nonce or "")
+
+
+@app.get("/api/social/signin-status")
+def signin_status():
+    """Which platforms the sign-in helper has app keys for."""
+    try:
+        import requests
+        return J(requests.get(f"{social.AUTH_URL}/status", timeout=8).json())
+    except Exception:
+        return J({"ready": {}, "error": "Couldn't reach the sign-in service. Check your internet connection."})
+
+
+@app.post("/api/social/connect")
+def connect_start():
+    plat = (request.json or {}).get("platform")
+    if plat not in social.CONNECTABLE:
+        return err("This platform has no sign-in button.")
+    port = request.host.rsplit(":", 1)[1] if ":" in request.host else "80"
+    nonce = secrets.token_urlsafe(24)
+    CONNECTS[nonce] = {"platform": plat, "created": time.time(), "status": "waiting"}
+    url = f"{social.AUTH_URL}/start/{plat}?port={port}&nonce={nonce}"
+    if not os.environ.get("VORBIX_NO_BROWSER"):  # set in tests
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    return J({"nonce": nonce, "url": url})
+
+
+@app.get("/oauth/done")
+def oauth_done():
+    return Response(OAUTH_DONE_PAGE, mimetype="text/html")
+
+
+@app.post("/api/social/oauth-result")
+def oauth_result():
+    body = request.json or {}
+    c = _connect(body.get("nonce"))
+    if not c or c["status"] != "waiting":
+        return err("This sign-in has expired or was already used. Click Connect again in Vorbix Clipper.", 410)
+    if body.get("error"):
+        c.update(status="error", error=str(body["error"])[:500])
+        return J({"status": "error", "error": c["error"]})
+    try:
+        data = json.loads(base64.urlsafe_b64decode(body["data"] + "=" * (-len(body["data"]) % 4)))
+        accts = [{"display_name": str(a["display_name"])[:120], "credentials": dict(a["credentials"])}
+                 for a in data["accounts"]]
+        if data["platform"] != c["platform"] or not accts:
+            raise ValueError("wrong platform or no accounts")
+    except Exception:
+        c.update(status="error", error="The sign-in reply couldn't be read. Try connecting again.")
+        return J({"status": "error", "error": c["error"]})
+    if len(accts) == 1:
+        _save_account(c["platform"], accts[0])
+        c.update(status="done", saved=[accts[0]["display_name"]])
+    else:
+        c.update(status="choose", accounts=accts)
+    return J({"status": c["status"], "platform": social.PLATFORMS[c["platform"]]})
+
+
+@app.get("/api/social/connect/<nonce>")
+def connect_status(nonce):
+    c = _connect(nonce)
+    if not c:
+        return J({"status": "expired"})
+    return J({"status": c["status"], "error": c.get("error"), "saved": c.get("saved", []),
+              "choices": [a["display_name"] for a in c.get("accounts", [])]})
+
+
+@app.post("/api/social/connect/<nonce>/choose")
+def connect_choose(nonce):
+    c = _connect(nonce)
+    if not c or c["status"] != "choose":
+        return err("This sign-in has expired. Click Connect again.", 410)
+    picks = [i for i in (request.json or {}).get("indexes", []) if isinstance(i, int) and 0 <= i < len(c["accounts"])]
+    if not picks:
+        return err("Pick at least one account.")
+    for i in picks:
+        _save_account(c["platform"], c["accounts"][i])
+    c.update(status="done", saved=[c["accounts"][i]["display_name"] for i in picks], accounts=[])
+    return J({"ok": True})
+
+
+@app.delete("/api/social/connect/<nonce>")
+def connect_cancel(nonce):
+    CONNECTS.pop(nonce, None)
+    return J({"ok": True})
+
+
+OAUTH_DONE_PAGE = """<!doctype html><meta charset="utf-8"><title>Vorbix Clipper</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;background:#0b1020;color:#e6e9f5;display:grid;place-items:center;
+min-height:90vh;margin:0}.c{max-width:520px;padding:32px;border-radius:16px;background:rgba(255,255,255,.05);
+border:1px solid rgba(255,255,255,.1);text-align:center}h1{margin:0 0 8px;font-size:24px}</style>
+<div class="c"><h1 id="h">Finishing sign-in...</h1><p id="p"></p></div>
+<script>
+const f = new URLSearchParams(location.hash.slice(1));
+history.replaceState(null, "", location.pathname);  // keep tokens out of the address bar and history
+const show = (h, p) => { document.getElementById("h").textContent = h; document.getElementById("p").textContent = p; };
+fetch("/api/social/oauth-result", { method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ nonce: f.get("nonce"), data: f.get("data"), error: f.get("error") }) })
+  .then((r) => r.json()).then((r) => {
+    if (r.status === "done") show("Connected", "You can close this tab and go back to Vorbix Clipper.");
+    else if (r.status === "choose") show("Almost done", "Go back to Vorbix Clipper and pick which accounts to add.");
+    else show("Sign-in didn't finish", r.error || "Go back to Vorbix Clipper and try again.");
+  }).catch(() => show("Sign-in didn't finish", "Vorbix Clipper isn't running. Open it and click Connect again."));
+</script>"""
 
 
 @app.post("/api/social/accounts")
@@ -661,7 +797,7 @@ def add_account():
     if plat not in social.PLATFORMS:
         return err("Unknown platform")
     creds = body.get("credentials") or {}
-    missing = [k for k in social.REQUIRED[plat] if not creds.get(k)]
+    missing = [k for k in social.MANUAL[plat] if not creds.get(k)]
     if missing:
         return err("Missing: " + ", ".join(missing))
     aid = db.insert("social_accounts", platform=plat, display_name=body.get("display_name") or social.PLATFORMS[plat],
@@ -699,7 +835,8 @@ def add_posts():
         if not a:
             continue
         ids.append(db.insert("posts", clip_id=cid, account_id=aid, platform=a["platform"],
-                             caption=body.get("caption", ""), scheduled_at=when, status="scheduled",
+                             caption=body.get("caption", ""), title=(body.get("title") or "").strip()[:100] or None,
+                             scheduled_at=when, status="scheduled",
                              created_at=time.time()))
     if not ids:
         return err("Pick at least one connected account.")

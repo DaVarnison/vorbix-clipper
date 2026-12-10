@@ -204,6 +204,7 @@ async function projectPage(id) {
       <div class="muted small">${p.clips.length} clips · ${fmtDur(p.duration)} source · ${esc(p.language || "")} · transcribed with ${esc(p.asr_engine)} · clipped by ${esc(p.ai_engine)}${META.plan.unlimited ? "" : ` · ${p.credits_used} credits`}</div></div>
       <div class="right row"><span class="muted small">Sort by</span><div class="seg"><button data-s="score" class="${sort === "score" ? "on" : ""}">Virality Score</button><button data-s="time" class="${sort === "time" ? "on" : ""}">Timeline</button></div>
       <button class="btn" id="expall">⬇ Export all</button></div></div>
+      ${p.options && p.options.notice ? `<div class="card mb small">${esc(p.options.notice)}</div>` : ""}
       ${META.plan.plan.virality_score ? "" : `<div class="card mb small">Virality Score breakdowns are on Starter and above. Clips are still ranked by it. <a href="#/plans">See plans</a></div>`}
       <div class="cgrid">${clips.map((c, k) => clipCard(c, sort === "score" ? k + 1 : null)).join("")}</div></div>`;
     $$(".seg button").forEach((b) => b.onclick = () => { sort = b.dataset.s; cleanup(); draw(); });
@@ -290,7 +291,8 @@ async function postModal(c) {
     ${META.plan.plan.scheduler ? "" : `<div class="card mb small">Posting starts on the Starter plan. <a href="#/plans">Upgrade</a></div>`}
     ${accts.length ? `<div class="field"><span>Accounts</span>${accts.map((a) => `<label class="row"><input type="checkbox" value="${a.id}" checked> ${esc(META.platforms[a.platform])} · ${esc(a.display_name)}</label>`).join("")}</div>`
       : `<div class="card mb">No social accounts connected yet. <a href="#/social">Connect one</a>.</div>`}
-    <div class="field"><span>Caption</span><textarea id="pc" rows="5">${esc(cap)}</textarea></div>
+    <div class="field"><span>Title <span class="small muted">(YouTube and LinkedIn)</span></span><input id="ptl" maxlength="100" value="${esc(c.title || "")}"></div>
+    <div class="field"><span>Description / caption</span><textarea id="pc" rows="5">${esc(cap)}</textarea></div>
     <div class="field"><span>When</span><div class="row"><label class="row"><input type="radio" name="w" value="now" checked> Post now</label>
       <label class="row"><input type="radio" name="w" value="later"> Schedule</label><input type="datetime-local" id="pt" value="${local}"></div></div>
     <div class="row"><button class="btn" id="cx">Cancel</button><button class="btn primary right" id="pp" ${accts.length ? "" : "disabled"}>Schedule post</button></div>`, (m, close) => {
@@ -299,7 +301,7 @@ async function postModal(c) {
       const ids = $$("input[type=checkbox]:checked", m).map((x) => +x.value);
       const later = $("input[name=w]:checked", m).value === "later";
       const when = later ? new Date($("#pt", m).value).getTime() / 1000 : Date.now() / 1000;
-      try { await api("/api/posts", { method: "POST", json: { clip_id: c.id, account_ids: ids, caption: $("#pc", m).value, scheduled_at: when } }); close(); toast(later ? "Scheduled" : "Posting now. Track it in Social scheduler."); }
+      try { await api("/api/posts", { method: "POST", json: { clip_id: c.id, account_ids: ids, title: $("#ptl", m).value, caption: $("#pc", m).value, scheduled_at: when } }); close(); toast(later ? "Scheduled" : "Posting now. Track it in Social scheduler."); }
       catch (e) { toast(e.message, true); }
     };
   });
@@ -385,17 +387,43 @@ async function editor(id) {
   $("#rf").onchange = (e) => save({ edits: { remove_fillers: e.target.checked } }, true);
   $("#rs").onchange = (e) => save({ edits: { remove_silences: e.target.checked } }, true);
   // boundaries: move by one sentence
-  const sentEdges = () => { const ends = []; d.words.forEach((w, k) => { if (/[.!?]$/.test(w.w)) ends.push(k); }); return ends; };
+  // Places a clip can start or end: after a full stop, or at a pause. Stream transcripts often have no
+  // punctuation at all, so pauses (and failing that, a few seconds of words) keep the buttons working.
+  const edgesAfter = () => { const ws = d.words, out = [];
+    ws.forEach((w, k) => { const nx = ws[k + 1]; if (/[.!?]$/.test(w.w) || !nx || nx.s - w.e >= 0.5) out.push(k); }); return out; };
+  const STEP_MIN = 1.0, STEP_MAX = 12, STEP_FALLBACK = 3;  // seconds
   const bound = (which, dir) => {
-    const ws = d.words, ends = sentEdges();
+    const ws = d.words, ends = edgesAfter();
     let st = E().start ?? d.clip.start, en = E().end ?? d.clip.end;
     const k0 = ws.findIndex((w) => w.i === d.i0), k1 = ws.findIndex((w) => w.i === d.i1);
+    if (k0 < 0 || k1 < 0) return;
     if (which === "start") {
-      if (dir < 0) { const e = ends.filter((k) => k < k0 - 1).pop(); st = ws[e !== undefined ? e + 1 : 0].s; }
-      else { const e = ends.find((k) => k >= k0 && k < k1); if (e === undefined) return; st = ws[e + 1].s; }
+      if (dir < 0) {  // extend start: back to the previous edge, 1-12 s earlier
+        const e = ends.filter((k) => k < k0 - 1 && st - ws[k + 1].s >= STEP_MIN && st - ws[k + 1].s <= STEP_MAX).pop();
+        let k = e !== undefined ? e + 1 : k0; if (e === undefined) while (k > 0 && st - ws[k - 1].s <= STEP_FALLBACK) k--;
+        if (e === undefined && k > 0 && k === k0) k--;
+        st = ws[k].s;
+      } else {  // trim start: forward to the next edge, keeping at least a couple of seconds
+        const e = ends.find((k) => k >= k0 && k < k1 - 1 && ws[k + 1].s - st >= STEP_MIN && ws[k + 1].s - st <= STEP_MAX);
+        let k = e !== undefined ? e + 1 : k0; if (e === undefined) while (k < k1 - 1 && ws[k + 1].s - st <= STEP_FALLBACK) k++;
+        if (e === undefined && k === k0 && k < k1 - 1) k++;
+        if (k >= k1 || ws[k1].e - ws[k].s < 2) return toast("The clip can't get any shorter from the start.", true);
+        st = ws[k].s;
+      }
     } else {
-      if (dir > 0) { const e = ends.find((k) => k > k1); en = ws[e !== undefined ? e : ws.length - 1].e; }
-      else { const e = ends.filter((k) => k < k1 && k > k0).pop(); if (e === undefined) return; en = ws[e].e; }
+      if (dir > 0) {  // extend end: forward to the next edge, 1-12 s later
+        const e = ends.find((k) => k > k1 && ws[k].e - en >= STEP_MIN && ws[k].e - en <= STEP_MAX);
+        let k = e !== undefined ? e : k1; if (e === undefined) while (k < ws.length - 1 && ws[k + 1].e - en <= STEP_FALLBACK) k++;
+        if (e === undefined && k === k1 && k < ws.length - 1) k++;
+        if (k === k1) return toast("That's as far as the transcript goes here.", true);
+        en = ws[k].e;
+      } else {  // trim end: back to the previous edge
+        const e = ends.filter((k) => k < k1 && k > k0 && en - ws[k].e >= STEP_MIN && en - ws[k].e <= STEP_MAX).pop();
+        let k = e !== undefined ? e : k1; if (e === undefined) while (k > k0 + 1 && en - ws[k - 1].e <= STEP_FALLBACK) k--;
+        if (e === undefined && k === k1 && k > k0 + 1) k--;
+        if (k <= k0 || ws[k].e - st < 2) return toast("The clip can't get any shorter from the end.", true);
+        en = ws[k].e;
+      }
     }
     save({ edits: { start: st, end: en } }, true);
   };
@@ -713,12 +741,27 @@ async function socialPage() {
       ${p.status === "failed" ? `<button class="btn small" data-retry="${p.id}">Retry</button>` : ""}${p.status === "scheduled" ? `<button class="btn small ghost" data-del="${p.id}">Cancel</button>` : ""}</div>`).join("")}`).join("")
       : `<div class="muted">Nothing scheduled yet. Open a clip and choose Post.</div>`}</div>
     <div class="card"><h2>Social accounts</h2>
-      ${accts.map((a) => `<div class="post"><b>${esc(META.platforms[a.platform])}</b><span class="muted grow">${esc(a.display_name)}</span><button class="btn small ghost" data-rm="${a.id}">Disconnect</button></div>`).join("") || '<div class="muted mb">None connected.</div>'}
+      ${accts.map((a) => { const left = a.expires_at ? Math.ceil((a.expires_at - Date.now() / 1000) / 86400) : null;
+        return `<div class="post"><b>${esc(META.platforms[a.platform])}</b><span class="grow"><span class="muted">${esc(a.display_name)}</span>
+        ${left === null ? "" : `<div class="small" style="color:${left < 7 ? "#fca5a5" : "var(--muted)"}">${left > 0 ? `Sign-in lasts ${left} more day${left === 1 ? "" : "s"}. Connect again before then.` : "Sign-in expired. Connect again."}</div>`}</span>
+        <button class="btn small ghost" data-rm="${a.id}">Disconnect</button></div>`; }).join("") || '<div class="muted mb">None connected.</div>'}
       <h3 class="mt">Connect an account</h3>
-      <div class="field"><span>Platform</span><select id="sp">${Object.entries(META.platforms).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></div>
+      <div class="small muted mb">Click a platform and sign in on its own page in your browser. Connecting an account again refreshes its sign-in.</div>
+      <div class="row" style="flex-wrap:wrap;gap:8px" id="cbtns">${META.connectable.map((k) => `<button class="btn" data-connect="${k}">${esc(META.platforms[k])}</button>`).join("")}</div>
+      <div class="small muted mt" id="cstat"></div>
+      <details class="mt"><summary class="small muted" style="cursor:pointer">Paste tokens by hand, or use a Webhook</summary>
+      <div class="field mt"><span>Platform</span><select id="sp">${Object.entries(META.platforms).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></div>
       <div class="field"><span>Display name</span><input id="sn" placeholder="e.g. @vorbixstudios"></div>
-      <div id="sf"></div><button class="btn primary" id="sc">Connect</button>
-      <div class="small muted mt">Each platform needs your own developer app and access token. See the README for how to get them for YouTube, TikTok, Instagram, Facebook, LinkedIn and X, or use a Webhook to hand posts to Zapier, Make or n8n.</div></div></div></div>`;
+      <div id="sf"></div><button class="btn primary" id="sc">Add account</button>
+      <div class="small muted mt">Pasted tokens come from your own developer app (see the README), or use a Webhook to hand posts to Zapier, Make or n8n.</div></details></div></div></div>`;
+  $$("[data-connect]").forEach((b) => b.onclick = () => connectAccount(b.dataset.connect));
+  api("/api/social/signin-status").then((st) => {
+    if (!document.body.contains($("#cbtns"))) return;
+    const off = META.connectable.filter((k) => !(st.ready || {})[k]);
+    off.forEach((k) => { const b = $(`[data-connect="${k}"]`); b.disabled = true; b.title = "Sign-in for this platform isn't set up yet"; });
+    if (st.error) $("#cstat").textContent = st.error;
+    else if (off.length) $("#cstat").textContent = `Not set up yet: ${off.map((k) => META.platforms[k]).join(", ")}.`;
+  }).catch(() => {});
   const fields = () => { $("#sf").innerHTML = META.platform_fields[$("#sp").value].map((f) => `<div class="field"><span>${f}</span><input data-f="${f}" ${/secret|token/.test(f) ? 'type="password"' : ""}></div>`).join(""); };
   $("#sp").onchange = fields; fields();
   $("#sc").onclick = async () => {
@@ -730,6 +773,39 @@ async function socialPage() {
   $$("[data-del]").forEach((b) => b.onclick = async () => { await api("/api/posts/" + b.dataset.del, { method: "DELETE" }); socialPage(); });
   $$("[data-retry]").forEach((b) => b.onclick = async () => { await api(`/api/posts/${b.dataset.retry}/retry`, { method: "POST" }); socialPage(); });
   timers.push(setInterval(async () => { if (location.hash === "#/social" && posts.some((p) => ["scheduled", "posting"].includes(p.status))) { const n = await api("/api/posts"); if (JSON.stringify(n.map((x) => x.status)) !== JSON.stringify(posts.map((x) => x.status))) socialPage(); } }, 5000));
+}
+
+async function connectAccount(platform) {
+  let r;
+  try { r = await api("/api/social/connect", { method: "POST", json: { platform } }); } catch (e) { return toast(e.message, true); }
+  const name = META.platforms[platform];
+  modal(`<h2>Connect ${esc(name)}</h2><div id="cbody"><p>Your browser opened the ${esc(name)} sign-in page. Sign in there and allow Vorbix Clipper, then come back here.</p>
+    <div class="small muted mb">Browser didn't open? Copy this link into it:</div><input readonly id="curl" value="${esc(r.url)}" style="width:100%"></div>
+    <div class="row mt"><button class="btn" id="cx">Cancel</button></div>`, (m, close) => {
+    const stop = () => { clearInterval(t); api("/api/social/connect/" + r.nonce, { method: "DELETE" }).catch(() => {}); close(); };
+    $("#cx", m).onclick = stop;
+    $("#curl", m).onclick = (e) => e.target.select();
+    const t = setInterval(async () => {
+      if (!document.body.contains(m)) { clearInterval(t); return; }
+      const st = await api("/api/social/connect/" + r.nonce).catch(() => null);
+      if (!st || st.status === "waiting") return;
+      clearInterval(t);
+      if (st.status === "done") { close(); toast(`Connected ${st.saved.join(", ")}`); socialPage(); }
+      else if (st.status === "choose") {
+        $("#cbody", m).innerHTML = `<p>Which ${platform === "facebook" ? "Pages" : "accounts"} should Vorbix Clipper post to?</p>
+          ${st.choices.map((c, i) => `<label class="row"><input type="checkbox" value="${i}" ${i ? "" : "checked"}> ${esc(c)}</label>`).join("")}
+          <button class="btn primary mt" id="cadd">Add</button>`;
+        $("#cadd", m).onclick = async () => {
+          const indexes = $$("#cbody input:checked", m).map((x) => +x.value);
+          try { await api(`/api/social/connect/${r.nonce}/choose`, { method: "POST", json: { indexes } }); close(); toast("Connected"); socialPage(); }
+          catch (e) { toast(e.message, true); }
+        };
+      } else {
+        $("#cbody", m).innerHTML = `<p style="color:#fca5a5">${esc(st.error || "The sign-in expired. Try again.")}</p>`;
+        $("#cx", m).textContent = "Close";
+      }
+    }, 1500);
+  });
 }
 
 /* ------------------------------------------------------------------ plans */

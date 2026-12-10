@@ -140,8 +140,10 @@ You can also upload an `.srt`, `.vtt` or `.txt` transcript with a video; it's us
   aspect ratio, and default filler/silence/B-roll settings.
 - **Export:** 1080p or 720p H.264 MP4, captions `.srt`, and Premiere Pro / DaVinci Resolve XML.
 - **Posting:** YouTube Shorts, TikTok, Instagram Reels, Facebook Reels, LinkedIn and X through their official APIs,
-  plus a Webhook for Zapier, Make or n8n. Each platform needs your own developer app and token (fields are shown
-  on the Social scheduler page). Scheduled posts are rendered and sent by a background scheduler.
+  plus a Webhook for Zapier, Make or n8n. Connect accounts with the **Connect** buttons on the Social scheduler
+  page: you sign in on the platform's own page and the app keeps the tokens on your computer (see
+  [Social sign-in](auth-worker/README.md)). Tokens can also be pasted by hand. Scheduled posts are rendered and
+  sent by a background scheduler.
 - **Plans & credits:** Free, Starter, Pro and Business framing, with a Pro trial for new accounts and
   1 credit = 1 minute. Plan rules apply: watermark on Free, B-roll on Pro, posting from Starter, and brand
   template limits. Switching plans is a demo; no payments are taken.
@@ -151,7 +153,11 @@ You can also upload an `.srt`, `.vtt` or `.txt` transcript with a video; it's us
 MIT (see `LICENSE`). The caption fonts in `fonts/` are under the SIL Open Font License (see `fonts/README.md`).
 The desktop installer bundles an ffmpeg build, which is GPL-licensed; its license ships next to it.
 
-## Getting social tokens (summary)
+## Social sign-in
+The Connect buttons go through a small sign-in helper on Cloudflare (`auth-worker/`) that holds the developer-app
+keys. Setting up each platform's developer app is covered in [auth-worker/README.md](auth-worker/README.md).
+
+To paste tokens by hand instead (Social scheduler → "Paste tokens by hand"):
 - YouTube: Google Cloud project → YouTube Data API v3 → OAuth client → get a refresh token with scope `youtube.upload`.
 - TikTok: TikTok for Developers app with Content Posting API → user access token (`video.publish`). Until TikTok
   audits your app, posts are private (`SELF_ONLY`).

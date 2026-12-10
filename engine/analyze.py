@@ -761,3 +761,115 @@ def keyword_flags(words, i0, i1, kws):
 
 def emoji_for(word):
     return EMOJI_MAP.get(norm(word))
+
+
+# ---------------------------------------------------------------- "find where I say ..." prompts
+_SAY_RE = re.compile(r"\b(?:say|says|saying|said|mention|mentions|mentioning|shout|shouts|yell|yells)\s+(.{2,40}?)\s*(?:$|[.!?,;])",
+                     re.I)
+
+
+def wanted_phrases(prompt):
+    """Exact phrases the creator wants clipped: anything in quotes ("Clip that"), else what follows
+    'say/saying/mention ...'. Returned as lists of normalised tokens."""
+    if not prompt:
+        return []
+    found = re.findall(r'["\u201c\u201d\u201e]([^"\u201c\u201d\u201e]{2,60})["\u201c\u201d\u201e]', prompt)
+    found += re.findall(r"(?:^|\s)'([^']{2,60})'(?:\s|$|[.!?,])", prompt)
+    if not found:
+        m = _SAY_RE.search(prompt)
+        if m:
+            found = [m.group(1)]
+    out = []
+    for f in found:
+        toks = [t for t in (norm(x).strip("'-") for x in f.split()) if t]
+        if toks and toks not in out:
+            out.append(toks[:8])
+    return out
+
+
+def _close(a, b):
+    """Same word, allowing ASR slips: 'clip'/'clipped'/'clips', one wrong letter in words of 5+ letters."""
+    if a == b or (len(b) >= 3 and (a.startswith(b) or b.startswith(a)) and abs(len(a) - len(b)) <= 3):
+        return True
+    if min(len(a), len(b)) < 5 or abs(len(a) - len(b)) > 1:  # "flip" is not "clip"
+        return False
+    prev = list(range(len(b) + 1))  # edit distance <= 1
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+        prev = cur
+    return prev[-1] <= 1
+
+
+def find_phrase(words, toks):
+    """Word-index ranges (i0, i1) where the phrase is said."""
+    ws = [norm(w["w"]).strip("'-") for w in words]
+    hits, n = [], len(toks)
+    for i in range(len(ws) - n + 1):
+        if all(_close(ws[i + j], toks[j]) for j in range(n)):
+            if not hits or words[i]["s"] - words[hits[-1][1]]["e"] > 8:  # "clip that, clip that!" is one moment
+                hits.append((i, i + n - 1))
+            else:
+                hits[-1] = (hits[-1][0], i + n - 1)
+    return hits
+
+
+def phrase_clips(words, phrases, length_key="auto", timeframe=None):
+    """One clip per time the creator says a requested phrase. Phrases like "clip that" come right after the
+    moment, so each clip ends just after the phrase and starts the clip length before it.
+    Returns (clips, phrases_not_heard)."""
+    if timeframe:
+        words = [w for w in words if w["s"] >= timeframe[0] and w["e"] <= timeframe[1]]
+    if not words or not phrases:
+        return [], [" ".join(p) for p in phrases]
+    lo, hi = CLIP_LENGTHS.get(length_key, CLIP_LENGTHS["auto"])
+    target = min(hi, max(lo, 30.0))
+    sents = sentences(words)
+    idf = _idf(sents)
+    starts = {s["i0"] for s in sents}
+    ends = {s["i1"] for s in sents}
+    out, missing = [], []
+    for toks in phrases:
+        said = " ".join(toks)
+        hits = find_phrase(words, toks)
+        if not hits:
+            missing.append(said)
+        for h0, h1 in hits:
+            # end: after the phrase, at the end of its sentence if that's soon
+            i1 = h1
+            while i1 + 1 < len(words) and words[i1 + 1]["e"] - words[h1]["e"] <= 3 and i1 not in ends:
+                i1 += 1
+            t1 = words[i1]["e"]
+            # start: a sentence start about `target` seconds earlier, inside the allowed length
+            cands = [s["i0"] for s in sents if lo <= t1 - words[s["i0"]]["s"] <= hi]
+            if cands:
+                i0 = min(cands, key=lambda i: abs((t1 - words[i]["s"]) - target))
+            else:
+                i0 = h0
+                while i0 > 0 and t1 - words[i0 - 1]["s"] <= target:
+                    i0 -= 1
+            t0 = words[i0]["s"]
+            if any(not (t1 <= c["start"] or t0 >= c["end"]) for c in out):
+                continue
+            br = {"hook": hook_score(words, i0, t0), "flow": flow_score(words, i0, i1, ends, starts),
+                  "value": value_score(words, i0, i1, idf, None), "trend": 50}
+            kws = keywords_for(words, i0, i1, idf)
+            title = make_title(words, i0, i1, kws)
+            m, s = divmod(int(words[h0]["s"]), 60)
+            when = f"{m // 60}:{m % 60:02d}:{s:02d}" if m >= 60 else f"{m}:{s:02d}"
+            out.append({"start": t0, "end": t1, "score": _virality(br), "breakdown": br, "title": title,
+                        "description": make_description(words, i0, i1, title),
+                        "hashtags": make_hashtags(kws, []), "keywords": kws, "pinned": True,
+                        "asked": f'You asked for "{said}": said at {when}.', "reason": _reason(br)})
+    out.sort(key=lambda c: c["start"])
+    return out, missing
+
+
+def merge_pinned(pinned, clips):
+    """Requested-phrase clips first (in video order), then the rest, minus any that mostly overlap them."""
+    def overlap(a, b):
+        return max(0.0, min(a["end"], b["end"]) - max(a["start"], b["start"])) / max(0.1, min(
+            a["end"] - a["start"], b["end"] - b["start"]))
+    rest = [c for c in clips if all(overlap(c, p) < 0.5 for p in pinned)]
+    return pinned + rest

@@ -1,0 +1,8 @@
+name = "vorbix-auth"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Served at https://vorbix-auth.<your-subdomain>.workers.dev
+# Secrets are added with `npx wrangler secret put NAME` or in the Cloudflare dashboard
+# (Workers & Pages -> vorbix-auth -> Settings -> Variables and Secrets). See README "Social sign-in".

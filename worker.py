@@ -102,6 +102,12 @@ def process(pid):
         prompt = opts.get("prompt", "")
         trends = [t.strip().lower() for t in (db.get_setting("trends") or "").split(",") if t.strip()] or None
         clips, ai = [], "heuristic"
+        # "find where I say ..." prompts: a clip for every time the phrase is said, ranked first
+        pinned, not_heard = analyze.phrase_clips(words, analyze.wanted_phrases(prompt), length, tf)
+        opts["notice"] = ("Didn't hear " + " or ".join(f'"{x}"' for x in not_heard) + " anywhere in the video's "
+                          "speech, so clips were picked as usual. Speech under loud game audio can be missed."
+                          ) if not_heard else ""
+        db.update("projects", pid, options=json.dumps(opts))
         if llm.reads_full_transcript():
             try:
                 clips = analyze.llm_clips(words, info["duration"], length, opts.get("max_clips"), tf, prompt,
@@ -118,6 +124,7 @@ def process(pid):
             chat_prof = _chat_profile(p, opts, d, info["duration"])
             clips = analyze.find_clips(words, info["duration"], length, opts.get("max_clips"), tf, trends, prompt,
                                        energy, chat_prof)
+        clips = analyze.merge_pinned(pinned, clips)
         if not clips:
             raise RuntimeError("Couldn't find any complete moments in the requested clip length. "
                                "Try a shorter clip length.")
@@ -140,6 +147,7 @@ def process(pid):
             _set(pid, progress=0.72 + 0.23 * (k + 1) / len(clips))
         samples.sort(key=lambda s: s["t"])
         clips = analyze.streamer_adjust(clips, samples)  # streamer on cam vs game dialogue / cutscenes
+        clips.sort(key=lambda c: not c.get("pinned"))  # requested phrases stay on top
         db.conn().execute("UPDATE transcripts SET faces=? WHERE project_id=?", (json.dumps(samples), pid))
         db.conn().commit()
 
@@ -161,7 +169,7 @@ def process(pid):
             }
             db.insert("clips", project_id=pid, rank=rank, start=c["start"], end=c["end"], title=c["title"],
                       description=c["description"], hashtags=json.dumps(c["hashtags"]), score=c["score"],
-                      breakdown=json.dumps(c["breakdown"]), reason=c["reason"], keywords=json.dumps(c["keywords"]),
+                      breakdown=json.dumps(c["breakdown"]), reason=(c.get("asked", "") + " " + c["reason"]).strip(), keywords=json.dumps(c["keywords"]),
                       edits=json.dumps(edits), created_at=time.time(), updated_at=time.time())
         _set(pid, "done", 1.0, status="done")
         try:
