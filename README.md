@@ -8,9 +8,22 @@ Built by Vorbix Studios.
 Flow: paste a link or upload a file → watch it process → ranked clips with a Virality Score → open a clip in
 the editor (transcript cutting, captions, layout, B-roll, brand) → export HD or post/schedule.
 
-## Quick start (local)
+## Download
 
-Requires Python 3.10+ and ffmpeg (with libass, which standard builds include).
+Get the installer from the [latest release](https://github.com/DaVarnison/vorbix-clipper/releases/latest):
+
+- **Windows:** `Vorbix.Clipper_x.y.z_x64-setup.exe`
+- **Mac (Apple silicon):** `Vorbix.Clipper_x.y.z_aarch64.dmg`
+
+That's all you need. The app comes with everything it uses built in (its engine, ffmpeg and the video
+downloader), so there's nothing else to install: no Python, no command line. The speech-to-text model downloads
+itself the first time you process a video, and optional extras (free local AI, the NVIDIA GPU pack) are one
+click in the app. The app updates itself when a new version is out.
+
+## Run from source (developers only)
+
+Only needed if you want to work on the code. Requires Python 3.10+ and ffmpeg (with libass, which standard
+builds include).
 
 ```bash
 pip install -r requirements.txt          # flask, opencv, scikit-image, faster-whisper, yt-dlp ...

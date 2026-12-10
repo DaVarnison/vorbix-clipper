@@ -192,7 +192,7 @@
     set vt(t) { this.video.currentTime = Math.max(0, t - (this.off || 0)); }
     outTime() { return this.segs && this.segs.length ? mapTime(this.segs, this.vt) : 0; }
     seek(o) { if (!this.segs || !this.segs.length) return; this.vt = unmapTime(this.segs, Math.max(0, Math.min(this.outDur - 0.01, o))); this.draw(); }
-    play() { if (!this.segs.length) return; if (this.outTime() >= this.outDur - 0.05) this.seek(0); this.video.play(); this.big.classList.add("hidden"); this.el.querySelector(".pp").textContent = "❚❚"; requestAnimationFrame(this._loop); }
+    play() { if (!this.segs || !this.segs.length) return; if (this.outTime() >= this.outDur - 0.05) this.seek(0); this.video.play(); this.big.classList.add("hidden"); this.el.querySelector(".pp").textContent = "❚❚"; requestAnimationFrame(this._loop); }
     pause() { this.video.pause(); this.big.classList.remove("hidden"); this.el.querySelector(".pp").textContent = "▶"; Object.values(this.brollVids).forEach((v) => v.pause()); }
     toggle() { this.video.paused ? this.play() : this.pause(); }
     destroy() { this.pause(); this.video.removeAttribute("src"); this.video.load(); this.dead = true; }

@@ -26,7 +26,10 @@ function modal(html, onMount) {
   document.body.appendChild(bg); onMount && onMount(bg.firstElementChild, () => bg.remove());
   return bg;
 }
-function cleanup() { timers.forEach(clearInterval); timers = []; players.forEach((p) => p.destroy()); players = []; }
+function cleanup() {
+  timers.forEach(clearInterval); timers = []; players.forEach((p) => p.destroy()); players = [];
+  if (window.edStop) { window.edStop(); window.edStop = null; }  // the Editor's preview (editor.js)
+}
 async function refreshCredits() {
   const p = await api("/api/plan"); META && (META.plan = p);
   for (const id of ["#upgrade-btn", "#nav-plans"]) { const el = $(id); if (el) el.style.display = p.unlimited ? "none" : ""; }
@@ -53,6 +56,7 @@ async function route() {
   if (a === "c") return editor(+b);
   if (a === "brand") { location.replace("#/settings/brand" + (b ? "/" + b : "")); return; }
   if (a === "social") return socialPage();
+  if (a === "editor") return b ? editorPage(+b) : editorHome();
   if (a === "plans") return plansPage();
   if (a === "settings") return b === "brand" ? brandPage(+h.split("/")[3] || null) : settingsPage();
   view.innerHTML = `<div class="page">Not found</div>`;
@@ -61,7 +65,7 @@ window.addEventListener("hashchange", route);
 
 /* ------------------------------------------------------------------ home */
 async function home() {
-  crumbs([["Home"]]);
+  crumbs([["Clipper"]]);
   const [kits, folders] = await Promise.all([api("/api/brand-kits"), api("/api/folders")]);
   const plan = META.plan.plan;
   view.innerHTML = `<div class="page">
@@ -192,9 +196,17 @@ function projectMenu(id, folders, reload) {
 }
 
 /* ------------------------------------------------------------------ project: processing + ranked clips */
+const gb = (b) => (b / 1e9).toFixed(b >= 1e10 ? 0 : 1) + " GB";
+function spaceCard(p) {
+  const s = p.space || {};
+  if (s.state === "full") return `<div class="card mb row wrap" style="gap:12px"><div class="grow small">This video takes <b>${gb(s.size)}</b>. Once your clips are posted or scheduled, keep just the minute before and after each clip to free about <b>${gb(Math.max(0, s.size - s.after))}</b>.</div><button class="btn" id="freesp">Free up space</button></div>`;
+  if (s.state === "working") return `<div class="card mb small">Freeing up space… this takes a few minutes for a long video.</div>`;
+  if (s.state === "saved") return `<div class="card mb small muted">Space freed${s.saved ? `: saved ${gb(s.saved)}` : ""}. Only the minute around each clip is kept.</div>`;
+  return "";
+}
 async function projectPage(id) {
   let p = await api("/api/projects/" + id);
-  crumbs([["Home", "#/"], [p.title || "Project"]]);
+  crumbs([["Clipper", "#/"], [p.title || "Project"]]);
   if (p.status !== "done") return processing(p);
   let sort = "score";
   const draw = () => {
@@ -203,13 +215,26 @@ async function projectPage(id) {
       <div><h1 style="margin:0">${esc(p.title || "Untitled")}</h1>
       <div class="muted small">${p.clips.length} clips · ${fmtDur(p.duration)} source · ${esc(p.language || "")} · transcribed with ${esc(p.asr_engine)} · clipped by ${esc(p.ai_engine)}${META.plan.unlimited ? "" : ` · ${p.credits_used} credits`}</div></div>
       <div class="right row"><span class="muted small">Sort by</span><div class="seg"><button data-s="score" class="${sort === "score" ? "on" : ""}">Virality Score</button><button data-s="time" class="${sort === "time" ? "on" : ""}">Timeline</button></div>
-      <button class="btn" id="expall">⬇ Export all</button></div></div>
+      <button class="btn" id="edfull" title="Open the whole video in the Editor">🎬 Edit full video</button>
+      <button class="btn" id="expall">⬇ Export all</button><button class="btn danger" id="pdel">Delete</button></div></div>
+      ${spaceCard(p)}
       ${p.options && p.options.notice ? `<div class="card mb small">${esc(p.options.notice)}</div>` : ""}
       ${META.plan.plan.virality_score ? "" : `<div class="card mb small">Virality Score breakdowns are on Starter and above. Clips are still ranked by it. <a href="#/plans">See plans</a></div>`}
       <div class="cgrid">${clips.map((c, k) => clipCard(c, sort === "score" ? k + 1 : null)).join("")}</div></div>`;
     $$(".seg button").forEach((b) => b.onclick = () => { sort = b.dataset.s; cleanup(); draw(); });
     $("#expall").onclick = async () => { for (const c of p.clips) await api(`/api/clips/${c.id}/render`, { method: "POST", json: { quality: "1080p" } }); toast("Rendering all clips. Download buttons appear on each clip when ready."); };
     $$(".ccard").forEach((card) => wireClipCard(card, p.clips.find((c) => c.id == card.dataset.id)));
+    $("#edfull").onclick = async () => { try { const r = await api("/api/edits", { method: "POST", json: { project_id: id } }); location.hash = "#/editor/" + r.id; } catch (e) { toast(e.message, true); } };
+    $("#pdel").onclick = async () => {
+      if (!confirm(`Delete "${p.title || "this video"}", its ${p.clips.length} clips and all its files? Scheduled posts for these clips are cancelled. This can't be undone.`)) return;
+      await api("/api/projects/" + id, { method: "DELETE" }); toast("Deleted"); location.hash = "#/";
+    };
+    const fs = $("#freesp");
+    if (fs) fs.onclick = async () => {
+      if (!confirm("Keep only the minute before and after each clip and remove the rest of this video? You won't be able to extend clips past that minute or use the rest in the Editor. This can't be undone.")) return;
+      p.space = await api(`/api/projects/${id}/free-space`, { method: "POST" }); cleanup(); draw();
+      timers.push(setInterval(async () => { const n = await api("/api/projects/" + id); if (n.space.state !== "working") { p = n; cleanup(); draw(); toast("Space freed"); } }, 4000));
+    };
   };
   draw();
   timers.push(setInterval(async () => {
@@ -230,12 +255,15 @@ function clipCard(c, rank) {
     <div class="pv" style="display:flex;justify-content:center"></div>
     <div class="row wrap">
       <a class="btn small primary" href="#/c/${c.id}">✏️ Edit</a>
+      <button class="btn small ged" title="Open this clip in the full video Editor">🎬 Editor</button>
       <span class="exp"></span>
       <button class="btn small post">📤 Post</button>
       <span class="right row"><button class="btn small ghost fb" data-v="1" style="${c.feedback === 1 ? "color:#22c55e" : ""}">👍</button><button class="btn small ghost fb" data-v="-1" style="${c.feedback === -1 ? "color:#ef4444" : ""}">👎</button></span>
     </div></div>`;
 }
 function wireClipCard(card, c) {
+  const ge = $(".ged", card);
+  if (ge) ge.onclick = async () => { try { const r = await api("/api/edits", { method: "POST", json: { clip_id: c.id } }); location.hash = "#/editor/" + r.id; } catch (e) { toast(e.message, true); } };
   const pv = $(".pv", card);
   const pl = new ClipPlayer(pv, { width: 270, styles: META.caption_styles, emojiMap: META.emoji_map, maxHeight: 480 });
   players.push(pl);
@@ -310,7 +338,7 @@ async function postModal(c) {
 /* ------------------------------------------------------------------ editor */
 async function editor(id) {
   let d = await api("/api/clips/" + id);
-  crumbs([["Home", "#/"], [d.project.title || "Project", "#/p/" + d.project.id], ["Edit clip"]]);
+  crumbs([["Clipper", "#/"], [d.project.title || "Project", "#/p/" + d.project.id], ["Edit clip"]]);
   const kits = await api("/api/brand-kits");
   let tab = "captions", sel = null, saveT = null;
   view.innerHTML = `<div class="editor">
@@ -365,7 +393,7 @@ async function editor(id) {
     else { anchor = i; sel = [i, i]; if (i >= d.i0 && i <= d.i1) { const t = VX.mapTime(d.segments, +w.dataset.s); pl.seek(t); } }
     drawTranscript();
   };
-  let lastNow = null;
+  var lastNow = null;  // var: markNow can run during setData, before this line
   function markNow(src) {
     const w = d.words.find((x) => src >= x.s && src <= x.e + 0.05);
     if (w && w.i !== lastNow) { $$("#tr .now").forEach((x) => x.classList.remove("now")); const el = $(`#tr [data-i="${w.i}"]`); if (el) { el.classList.add("now"); if (!pl.video.paused) el.scrollIntoView({ block: "nearest" }); } lastNow = w.i; }
@@ -392,6 +420,7 @@ async function editor(id) {
   const edgesAfter = () => { const ws = d.words, out = [];
     ws.forEach((w, k) => { const nx = ws[k + 1]; if (/[.!?]$/.test(w.w) || !nx || nx.s - w.e >= 0.5) out.push(k); }); return out; };
   const STEP_MIN = 1.0, STEP_MAX = 12, STEP_FALLBACK = 3;  // seconds
+  const KEPT = "The rest of this video was removed to save space (about a minute either side of each clip is kept), so the clip can't go further.";
   const bound = (which, dir) => {
     const ws = d.words, ends = edgesAfter();
     let st = E().start ?? d.clip.start, en = E().end ?? d.clip.end;
@@ -402,6 +431,7 @@ async function editor(id) {
         const e = ends.filter((k) => k < k0 - 1 && st - ws[k + 1].s >= STEP_MIN && st - ws[k + 1].s <= STEP_MAX).pop();
         let k = e !== undefined ? e + 1 : k0; if (e === undefined) while (k > 0 && st - ws[k - 1].s <= STEP_FALLBACK) k--;
         if (e === undefined && k > 0 && k === k0) k--;
+        if (ws[k].s < d.range[0] - 0.05) { while (k < k0 && ws[k].s < d.range[0] - 0.05) k++; if (k === k0) return toast(KEPT, true); }
         st = ws[k].s;
       } else {  // trim start: forward to the next edge, keeping at least a couple of seconds
         const e = ends.find((k) => k >= k0 && k < k1 - 1 && ws[k + 1].s - st >= STEP_MIN && ws[k + 1].s - st <= STEP_MAX);
@@ -416,6 +446,7 @@ async function editor(id) {
         let k = e !== undefined ? e : k1; if (e === undefined) while (k < ws.length - 1 && ws[k + 1].e - en <= STEP_FALLBACK) k++;
         if (e === undefined && k === k1 && k < ws.length - 1) k++;
         if (k === k1) return toast("That's as far as the transcript goes here.", true);
+        if (ws[k].e > d.range[1] + 0.05) { while (k > k1 && ws[k].e > d.range[1] + 0.05) k--; if (k === k1) return toast(KEPT, true); }
         en = ws[k].e;
       } else {  // trim end: back to the previous edge
         const e = ends.filter((k) => k < k1 && k > k0 && en - ws[k].e >= STEP_MIN && en - ws[k].e <= STEP_MAX).pop();
@@ -852,8 +883,8 @@ async function settingsPage() {
       <textarea id="tr" rows="3" style="width:100%">${esc(META.trends)}</textarea><button class="btn mt" id="ts">Save</button></div>
     <div class="card mb"><h3>Storage</h3>
       <div id="stf" class="mb"><div class="small muted">Checking storage…</div></div>
-      <label class="row"><input type="checkbox" id="ss" ${META.save_space ? "checked" : ""}> <b>Save space</b></label>
-      <div class="muted small mt">Once clips are found, keep only the minute of video either side of each clip (compressed${META.gpu_encode ? " on your GPU" : ""}) and delete the full download. A 6-hour stream drops from ~16 GB to ~1 GB. You can still edit and extend clips within that minute.</div>
+      <label class="row"><input type="checkbox" id="ss" ${META.save_space ? "checked" : ""}> <b>Free up space automatically</b></label>
+      <div class="muted small mt">When off (the default), each video's page has a <b>Free up space</b> button you can press once you've posted or scheduled its clips. Freeing up space keeps only the minute of video either side of each clip (compressed${META.gpu_encode ? " on your GPU" : ""}) and removes the full download, so a 6-hour stream drops from ~16 GB to ~1 GB. Turn this on to do it as soon as clips are found. Either way, clips can't be extended past that minute and the Editor can't use the rest of the video afterwards.</div>
       <div class="small mt">${META.space_saved > 0 ? `Saved so far: <b>${(META.space_saved / 1e9).toFixed(1)} GB</b>` : ""}</div></div>
     <div class="card mb"><h3>Video encoding</h3><div class="small">${META.gpu_encode ? `Using your ${esc(META.gpu_encode)}: faster previews and exports.` : "Using the CPU (no NVIDIA, AMD or Intel GPU encoder found). Everything works, just slower."}</div>
       <div id="gpk" class="mt"></div></div>
@@ -990,7 +1021,7 @@ async function settingsPage() {
     try { const r = await api("/api/notify/test", { method: "POST", json: { urls: $("#nfu").value } }); toast(r.message); }
     catch (e) { toast(e.message, true); } finally { b.disabled = false; }
   };
-  $("#ss").onchange = async (e) => { await api("/api/settings", { method: "POST", json: { save_space: e.target.checked } }); META = await api("/api/meta"); toast(e.target.checked ? "Save space is on" : "Save space is off: full videos are kept"); };
+  $("#ss").onchange = async (e) => { await api("/api/settings", { method: "POST", json: { save_space: e.target.checked } }); META = await api("/api/meta"); toast(e.target.checked ? "Space will be freed as soon as clips are found" : "Full videos are kept until you press Free up space"); };
   $("#ts").onclick = async () => { await api("/api/settings", { method: "POST", json: { trends: $("#tr").value } }); META = await api("/api/meta"); toast("Saved"); };
 }
 

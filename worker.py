@@ -61,12 +61,19 @@ def process(pid):
                 tf = None
             db.update("projects", pid, options=json.dumps(opts))
             _set(pid, file_path=src, title=p["title"] or title)
-        info = ingest.probe(src)
+        info = ingest.probe(src, require_audio=not opts.get("edit_only"))
         _set(pid, "prepare", 0.15, duration=info["duration"], width=info["width"], height=info["height"],
              fps=info["fps"])
         if tf:
             tf = [max(0.0, float(tf[0])), min(info["duration"], float(tf[1]))]
         span = (tf[1] - tf[0]) if tf else info["duration"]
+        if opts.get("edit_only"):  # uploaded in the Editor: just make the preview, no clip finding
+            proxy = os.path.join(d, "proxy.mp4")
+            ingest.make_proxy(src, proxy, duration=info["duration"],
+                              progress_cb=lambda f: _set(pid, progress=0.15 + 0.8 * f))
+            thumb = ingest.make_thumb(proxy, os.path.join(d, "thumb.jpg"), min(5, info["duration"] / 3))
+            _set(pid, "done", 1.0, status="done", proxy_path=proxy, thumb_path=thumb)
+            return
         if not p["credits_used"]:  # a retry of an already-charged project isn't charged again
             if plans.credits_left() < plans.credits_for(span):
                 raise RuntimeError(f"Not enough credits: this video needs {plans.credits_for(span)}, "
@@ -194,7 +201,29 @@ FOOTAGE_PAD = 60.0  # seconds kept either side of each clip (the editor's extend
 
 
 def save_space_on():
-    return (db.get_setting("save_space") or "1") == "1"
+    """Automatic Save space (Settings). Off by default: each project offers a "Free up space" button instead,
+    because the Editor and extending clips need the full video."""
+    return (db.get_setting("save_space") or "0") == "1"
+
+
+def space_info(p):
+    """Disk use of a project's video and what Free up space would leave."""
+    opts = db.jload(p["options"], {})
+    if opts.get("footage"):
+        return {"state": "saved", "saved": opts.get("footage_saved", 0)}
+    files = [x for x in (p["file_path"], p["proxy_path"]) if x and os.path.exists(x)]
+    if not files or p["status"] != "done":
+        return {"state": "none"}
+    size = sum(os.path.getsize(x) for x in files)
+    ranges = []
+    for c in db.q("SELECT start, end, edits FROM clips WHERE project_id=?", (p["id"],)):
+        e = db.jload(c["edits"], {})
+        ranges.append((min(c["start"], float(e.get("start", c["start"]))), max(c["end"], float(e.get("end", c["end"])))))
+    kept = sum(b - a for a, b in footage_windows(ranges, p["duration"] or 0)) if ranges else 0
+    worth = ranges and kept < 0.75 * (p["duration"] or 1)
+    state = "working" if opts.get("compact_requested") and not opts.get("compact_checked") else "full"
+    return {"state": state if worth else "small", "size": size,
+            "after": int(size * kept / max(1.0, p["duration"] or 1) * 0.6)}
 
 
 def footage_windows(ranges, duration, pad=None):
@@ -219,6 +248,15 @@ def source_for(p, start, end):
             return w["src"], w["a"]
     raise RuntimeError("That part of the video was removed to save space: only the minute either side of each "
                        "clip is kept. Trim the clip back inside that range, or process the video again.")
+
+
+def kept_range(p, t):
+    """(a, b): the stretch of source time the editor may use around source time t. With Save space that's the
+    kept piece holding t (a clip can't grow past footage that was deleted); otherwise the whole video."""
+    for w in db.jload(p["options"], {}).get("footage") or []:
+        if w["a"] - 0.05 <= t <= w["b"] + 0.05:
+            return w["a"], w["b"]
+    return 0.0, float(p["duration"] or 0)
 
 
 def proxy_for(p, t):
@@ -308,14 +346,12 @@ def compact(pid):
 
 
 def _next_to_compact():
-    if not save_space_on():
-        return None
     for p in db.q("SELECT id, options, file_path, proxy_path FROM projects WHERE status='done' ORDER BY id"):
         o = db.jload(p["options"], {})
         if o.get("footage"):
             if any(x and os.path.exists(x) for x in (p["file_path"], p["proxy_path"])):
                 return p["id"]  # leftover delete (a file that was open when the pieces were made)
-        elif not o.get("compact_checked"):
+        elif not o.get("compact_checked") and not o.get("edit_only") and (o.get("compact_requested") or save_space_on()):
             return p["id"]
     return None
 
@@ -413,6 +449,55 @@ def do_render(clip_id, quality="1080p"):
         traceback.print_exc()
         db.update("clips", clip_id, render_status="failed", render_error=str(e)[-1500:])
         raise
+
+
+def edit_ranges(pid):
+    """Source footage of a project the Editor can use: [(a, b), ...], or None if it isn't usable."""
+    p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+    if not p or p["status"] != "done" or not p["duration"]:
+        return None
+    pieces = db.jload(p["options"], {}).get("footage")
+    if pieces:
+        return [(w["a"], w["b"]) for w in pieces]
+    if not (p["file_path"] and os.path.exists(p["file_path"])):
+        return None
+    return [(0.0, float(p["duration"]))]
+
+
+def do_render_edit(edit_id, quality="1080p"):
+    from engine import editor
+    e = db.q1("SELECT * FROM edits WHERE id=?", (edit_id,))
+    tl = db.jload(e["timeline"], {})
+    db.update("edits", edit_id, render_status="rendering", render_progress=0, render_error=None)
+    try:
+        def src(pid, s, en):
+            return source_for(db.q1("SELECT * FROM projects WHERE id=?", (pid,)), s, en)
+
+        def asset(aid):
+            return db.q1("SELECT path FROM assets WHERE id=?", (aid,))["path"]
+        wd = os.path.join(db.DATA_DIR, "edits", str(edit_id))
+        if os.path.isdir(wd):
+            shutil.rmtree(wd, ignore_errors=True)
+        out, _ = editor.render_edit(tl, src, asset, wd, quality,
+                                    lambda f: db.update("edits", edit_id, render_progress=round(f, 3)))
+        db.update("edits", edit_id, render_status="done", render_path=out, render_progress=1.0)
+        return out
+    except Exception as ex:
+        traceback.print_exc()
+        db.update("edits", edit_id, render_status="failed", render_error=str(ex)[-1500:])
+        raise
+
+
+def queue_edit_render(edit_id, quality="1080p"):
+    key = f"edit{edit_id}"
+    with _lock:
+        f = _render_futures.get(key)
+        if f and not f.done():
+            return f
+        db.update("edits", edit_id, render_status="queued", render_progress=0)
+        f = render_pool.submit(do_render_edit, edit_id, quality)
+        _render_futures[key] = f
+        return f
 
 
 def queue_render(clip_id, quality="1080p"):

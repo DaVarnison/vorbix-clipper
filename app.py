@@ -16,8 +16,8 @@ from werkzeug.utils import secure_filename
 
 import db
 import worker
-from engine import (analyze, broll, captions, gpu, gpupack, ingest, llm, localai, notify, plans, reframe, render,
-                    social, storage, transcribe, updates)
+from engine import (analyze, broll, captions, editor, gpu, gpupack, ingest, llm, localai, notify, plans, reframe,
+                    render, social, storage, transcribe, updates)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=None)
@@ -201,6 +201,7 @@ def notify_test():
 
 # ------------------------------------------------------------------ projects
 def _project_out(p, with_clips=False):
+    raw = p
     p = dict(p)
     p["options"] = db.jload(p["options"], {})
     p.pop("file_path", None)
@@ -214,6 +215,7 @@ def _project_out(p, with_clips=False):
     if p["created_at"] and plans.current_plan()["watermark"]:
         p["expires_at"] = p["created_at"] + 3 * 86400
     if with_clips:
+        p["space"] = worker.space_info(raw)
         p["clips"] = [_clip_out(c) for c in
                       db.q("SELECT * FROM clips WHERE project_id=? ORDER BY score DESC, rank", (p["id"],))]
     return p
@@ -239,6 +241,8 @@ def list_projects():
     out = []
     for p in rows:
         if folder and str(p["folder_id"] or "") != folder:
+            continue
+        if db.jload(p["options"], {}).get("edit_only"):  # uploaded in the Editor: listed there, not here
             continue
         if qs:
             hay = (p["title"] or "").lower() + " " + (p["source_url"] or "").lower()
@@ -309,6 +313,18 @@ def retry_project(pid):
     db.update("projects", pid, status="queued", error=None, progress=0, stage="download")
     PIPE.wake.set()
     return J({"ok": True})
+
+
+@app.post("/api/projects/<int:pid>/free-space")
+def free_space(pid):
+    p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+    if not p:
+        abort(404)
+    opts = db.jload(p["options"], {})
+    opts["compact_requested"] = True
+    db.update("projects", pid, options=json.dumps(opts))
+    PIPE.wake.set()
+    return J(worker.space_info(db.q1("SELECT * FROM projects WHERE id=?", (pid,))))
 
 
 @app.delete("/api/projects/<int:pid>")
@@ -411,6 +427,7 @@ def _editor_payload(cid):
         "segments": segs, "out_words": out_words, "out_duration": render.seg_duration(segs),
         "shots": shots, "manual_framing": manual, "brand": brand, "logo": f"/api/brand-kits/{brand['_id']}/logo" if logo else None,
         "src": {"w": p["width"], "h": p["height"], "duration": p["duration"]},
+        "range": worker.kept_range(p, c["start"]),
         "fillers": [i for i in range(i0, i1 + 1) if analyze.is_filler(words, i)],
         "plan": plans.summary(),
     }
@@ -447,6 +464,14 @@ def patch_clip(cid):
             new["camera"] = reframe.clean_manual(new["camera"], st, en) or None
         edits.update(new)
         edits = {k: v for k, v in edits.items() if v is not None}
+        if "start" in new or "end" in new:  # stay inside the footage that still exists (Save space)
+            a, b = worker.kept_range(p, c["start"])
+            st = max(a, float(edits.get("start", c["start"])))
+            en = min(b, float(edits.get("end", c["end"])))
+            if en - st < 1:
+                return err("That part of the video was removed to save space: only about a minute either side "
+                           "of each clip is kept, so the clip can't move there.")
+            edits["start"], edits["end"] = st, en
         kw["edits"] = json.dumps(edits)
     if kw:
         kw["updated_at"] = time.time()
@@ -853,6 +878,215 @@ def del_post(post_id):
 @app.post("/api/posts/<int:post_id>/retry")
 def retry_post(post_id):
     db.update("posts", post_id, status="scheduled", scheduled_at=time.time(), result=None)
+    return J({"ok": True})
+
+
+# ------------------------------------------------------------------ video editor
+AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus"}
+
+
+def _edit_sources(tl):
+    """Footage info the editor page needs for every project a timeline (or the library) uses."""
+    out = {}
+    for pid in sorted({v["project_id"] for v in tl.get("video", [])}):
+        info = _library_project(pid)
+        if info:
+            out[str(pid)] = info
+    return out
+
+
+def _library_project(pid):
+    p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+    ranges = worker.edit_ranges(pid)
+    if not p or not ranges:
+        return None
+    pieces = db.jload(p["options"], {}).get("footage")
+    media = ([{"a": w["a"], "b": w["b"], "url": f"/api/projects/{pid}/proxy?w={k}"} for k, w in enumerate(pieces)]
+             if pieces else [{"a": 0.0, "b": float(p["duration"]), "url": f"/api/projects/{pid}/proxy"}])
+    return {"id": pid, "title": p["title"] or f"Video {pid}", "duration": p["duration"], "w": p["width"],
+            "h": p["height"], "thumb": f"/api/projects/{pid}/thumb" if p["thumb_path"] else None,
+            "media": media, "trimmed": bool(pieces), "edit_only": bool(db.jload(p["options"], {}).get("edit_only"))}
+
+
+def _asset_len(aid):
+    a = db.q1("SELECT duration FROM assets WHERE id=?", (aid,))
+    return a and a["duration"]
+
+
+def _edit_out(e):
+    e = dict(e)
+    e["timeline"] = db.jload(e["timeline"], {})
+    e["duration"] = editor.duration(e["timeline"])
+    e["has_render"] = bool(e["render_path"] and os.path.exists(e["render_path"]) and e["render_status"] == "done")
+    e.pop("render_path", None)
+    return e
+
+
+@app.get("/api/edits")
+def list_edits():
+    rows = [_edit_out(e) for e in db.q("SELECT * FROM edits ORDER BY updated_at DESC")]
+    for e in rows:
+        first = (e["timeline"].get("video") or [None])[0]
+        e["thumb"] = f"/api/projects/{first['project_id']}/thumb" if first else None
+        e.pop("timeline")
+    return J(rows)
+
+
+@app.post("/api/edits")
+def create_edit():
+    body = request.json or {}
+    pid, title, aspect = body.get("project_id"), body.get("title"), "16:9"
+    tl = {"aspect": aspect, "fit": "fit", "video": [], "text": [], "audio": []}
+    if body.get("clip_id"):
+        c = db.q1("SELECT * FROM clips WHERE id=?", (int(body["clip_id"]),))
+        if not c:
+            return err("That clip no longer exists.")
+        e = db.jload(c["edits"], {})
+        pid, title = c["project_id"], title or c["title"]
+        aspect = e.get("aspect") or "9:16"
+        tl = editor.initial(pid, float(e.get("start", c["start"])), float(e.get("end", c["end"])), aspect)
+    elif pid:
+        ranges = worker.edit_ranges(int(pid))
+        if not ranges:
+            return err("That video isn't ready to edit.")
+        p = db.q1("SELECT title FROM projects WHERE id=?", (int(pid),))
+        title = title or p["title"]
+        tl["video"] = [{"id": editor._id(), "project_id": int(pid), "s": a, "e": b, "volume": 1.0} for a, b in ranges]
+    tl = editor.clean(tl, worker.edit_ranges, _asset_len)
+    eid = db.insert("edits", title=(title or "Untitled edit")[:120], timeline=editor.dumps(tl), created_at=time.time(),
+                    updated_at=time.time())
+    return J({"id": eid}, 201)
+
+
+@app.get("/api/edits/<int:eid>")
+def get_edit(eid):
+    e = db.q1("SELECT * FROM edits WHERE id=?", (eid,))
+    if not e:
+        abort(404)
+    out = _edit_out(e)
+    out["sources"] = _edit_sources(out["timeline"])
+    return J(out)
+
+
+@app.patch("/api/edits/<int:eid>")
+def patch_edit(eid):
+    e = db.q1("SELECT * FROM edits WHERE id=?", (eid,))
+    if not e:
+        abort(404)
+    body = request.json or {}
+    kw = {"updated_at": time.time()}
+    if "title" in body:
+        kw["title"] = str(body["title"] or "Untitled edit")[:120]
+    if "timeline" in body:
+        tl = editor.clean(body["timeline"], worker.edit_ranges, _asset_len)
+        kw["timeline"] = editor.dumps(tl)
+        if e["render_status"] == "done":
+            kw["render_status"] = "stale"
+    db.update("edits", eid, **kw)
+    out = _edit_out(db.q1("SELECT * FROM edits WHERE id=?", (eid,)))
+    out["sources"] = _edit_sources(out["timeline"])
+    return J(out)
+
+
+@app.delete("/api/edits/<int:eid>")
+def delete_edit(eid):
+    e = db.q1("SELECT * FROM edits WHERE id=?", (eid,))
+    if e:
+        db.delete("edits", eid)
+        import shutil
+        shutil.rmtree(os.path.join(db.DATA_DIR, "edits", str(eid)), ignore_errors=True)
+    return J({"ok": True})
+
+
+@app.post("/api/edits/<int:eid>/render")
+def render_edit(eid):
+    if not db.q1("SELECT id FROM edits WHERE id=?", (eid,)):
+        abort(404)
+    worker.queue_edit_render(eid, (request.json or {}).get("quality", "1080p"))
+    return J({"ok": True})
+
+
+@app.get("/api/edits/<int:eid>/status")
+def edit_status(eid):
+    e = db.q1("SELECT * FROM edits WHERE id=?", (eid,))
+    if not e:
+        abort(404)
+    out = _edit_out(e)
+    return J({k: out[k] for k in ("render_status", "render_progress", "render_error", "has_render")})
+
+
+@app.get("/api/edits/<int:eid>/download")
+def download_edit(eid):
+    e = db.q1("SELECT * FROM edits WHERE id=?", (eid,))
+    if not e or not e["render_path"] or not os.path.exists(e["render_path"]):
+        abort(404)
+    name = re.sub(r"[^\w\- ]", "", e["title"] or f"edit {eid}").strip()[:60] or f"edit {eid}"
+    return send_file(e["render_path"], mimetype="video/mp4", as_attachment=request.args.get("dl") == "1",
+                     download_name=f"{name}.mp4", conditional=True)
+
+
+@app.get("/api/editor/library")
+def editor_library():
+    vids = []
+    for p in db.q("SELECT id FROM projects WHERE status='done' ORDER BY created_at DESC"):
+        info = _library_project(p["id"])
+        if not info:
+            continue
+        info["clips"] = [{"id": c["id"], "title": c["title"], "start": float(db.jload(c["edits"], {}).get("start", c["start"])),
+                          "end": float(db.jload(c["edits"], {}).get("end", c["end"]))}
+                         for c in db.q("SELECT * FROM clips WHERE project_id=? ORDER BY start", (p["id"],))]
+        vids.append(info)
+    music = db.q("SELECT id, name, duration FROM assets WHERE kind='audio' ORDER BY created_at DESC")
+    for m in music:
+        m["url"] = f"/api/assets/{m['id']}/file"
+    return J({"videos": vids, "music": music})
+
+
+@app.post("/api/assets")
+def upload_asset():
+    f = request.files.get("file")
+    if not f:
+        return err("Choose an audio file.")
+    ext = os.path.splitext(secure_filename(f.filename))[1].lower()
+    if ext not in AUDIO_EXT:
+        return err("That isn't an audio file this editor can use (MP3, WAV, M4A, AAC, OGG, FLAC or Opus).")
+    d = os.path.join(db.DATA_DIR, "assets")
+    os.makedirs(d, exist_ok=True)
+    aid = db.insert("assets", kind="audio", name=os.path.splitext(f.filename)[0][:120], path="", created_at=time.time())
+    path = os.path.join(d, f"{aid}{ext}")
+    f.save(path)
+    try:
+        import subprocess
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                    path], capture_output=True, text=True, timeout=60).stdout.strip() or 0)
+    except Exception:
+        dur = 0
+    if dur <= 0:
+        db.delete("assets", aid)
+        os.remove(path)
+        return err("That audio file couldn't be read.")
+    db.update("assets", aid, path=path, duration=dur)
+    return J({"id": aid, "name": os.path.splitext(f.filename)[0][:120], "duration": dur,
+              "url": f"/api/assets/{aid}/file"}, 201)
+
+
+@app.get("/api/assets/<int:aid>/file")
+def asset_file(aid):
+    a = db.q1("SELECT path FROM assets WHERE id=?", (aid,))
+    if not a or not os.path.exists(a["path"]):
+        abort(404)
+    return send_file(a["path"], conditional=True)
+
+
+@app.delete("/api/assets/<int:aid>")
+def delete_asset(aid):
+    a = db.q1("SELECT path FROM assets WHERE id=?", (aid,))
+    if a:
+        db.delete("assets", aid)
+        try:
+            os.remove(a["path"])
+        except OSError:
+            pass
     return J({"ok": True})
 
 

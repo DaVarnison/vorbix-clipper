@@ -38,6 +38,11 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS credit_ledger (
   id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, amount INTEGER, note TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS edits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, timeline TEXT, render_status TEXT, render_progress REAL,
+  render_path TEXT, render_error TEXT, created_at REAL, updated_at REAL);
+CREATE TABLE IF NOT EXISTS assets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, name TEXT, path TEXT, duration REAL, created_at REAL);
 """
 
 

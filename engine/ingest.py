@@ -173,14 +173,14 @@ def download(url, workdir, progress_cb=None, section=None):
     raise IngestError("Download finished but no file was produced.")
 
 
-def probe(path):
+def probe(path, require_audio=True):
     out = _run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path])
     info = json.loads(out)
     v = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
     a = next((s for s in info["streams"] if s["codec_type"] == "audio"), None)
     if not v:
         raise IngestError("No video stream found in that file.")
-    if not a:
+    if not a and require_audio:
         raise IngestError("This video has no audio track, so there is nothing to transcribe.")
     num, den = (v.get("avg_frame_rate") or "30/1").split("/")
     fps = float(num) / float(den) if float(den) else 30.0
