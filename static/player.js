@@ -101,6 +101,7 @@
     setData(d) {
       const first = !this.d;
       this.d = d;
+      if ("loudness" in d) this.setLoudness(d.loudness);
       const e = d.clip.edits || {};
       this.aspect = e.aspect || d.brand.aspect || "9:16";
       const ar = ASPECTS[this.aspect] || 9 / 16;
@@ -192,7 +193,26 @@
     set vt(t) { this.video.currentTime = Math.max(0, t - (this.off || 0)); }
     outTime() { return this.segs && this.segs.length ? mapTime(this.segs, this.vt) : 0; }
     seek(o) { if (!this.segs || !this.segs.length) return; this.vt = unmapTime(this.segs, Math.max(0, Math.min(this.outDur - 0.01, o))); this.draw(); }
-    play() { if (!this.segs || !this.segs.length) return; if (this.outTime() >= this.outDur - 0.05) this.seek(0); this.video.play(); this.big.classList.add("hidden"); this.el.querySelector(".pp").textContent = "❚❚"; requestAnimationFrame(this._loop); }
+    /* Quiet videos sound near-silent in the preview, so boost them toward the level the export evens them out to.
+       Web Audio gain plus a limiter; set from the video's measured loudness (LUFS). */
+    setLoudness(lufs) {
+      this.gainDb = lufs == null ? 0 : Math.max(0, Math.min(18, -16 - lufs));
+      if (this.gainNode) this.gainNode.gain.value = Math.pow(10, this.gainDb / 20);
+    }
+    _audioGraph() {
+      if (this.gainNode || !this.gainDb) return;
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        const ac = window.__vorbixAC = window.__vorbixAC || new AC();
+        if (ac.state === "suspended") ac.resume();
+        const src = ac.createMediaElementSource(this.video);
+        this.gainNode = ac.createGain(); this.gainNode.gain.value = Math.pow(10, this.gainDb / 20);
+        const lim = ac.createDynamicsCompressor();
+        lim.threshold.value = -3; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.003; lim.release.value = 0.1;
+        src.connect(this.gainNode).connect(lim).connect(ac.destination);
+      } catch (e) { /* no boost; plays at the original volume */ }
+    }
+    play() { if (!this.segs || !this.segs.length) return; this._audioGraph(); if (this.outTime() >= this.outDur - 0.05) this.seek(0); this.video.play(); this.big.classList.add("hidden"); this.el.querySelector(".pp").textContent = "❚❚"; requestAnimationFrame(this._loop); }
     pause() { this.video.pause(); this.big.classList.remove("hidden"); this.el.querySelector(".pp").textContent = "▶"; Object.values(this.brollVids).forEach((v) => v.pause()); }
     toggle() { this.video.paused ? this.play() : this.pause(); }
     destroy() { this.pause(); this.video.removeAttribute("src"); this.video.load(); this.dead = true; }

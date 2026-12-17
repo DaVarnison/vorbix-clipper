@@ -17,6 +17,39 @@ STAGES = [("download", "Uploading video"), ("prepare", "Preparing video"), ("tra
 render_pool = ThreadPoolExecutor(max_workers=int(os.environ.get("VORBIX_RENDER_WORKERS", "1")))
 _render_futures = {}
 _lock = threading.Lock()
+_loud_locks = {}
+
+
+def loudness_of(pid):
+    """A video's measured loudness in LUFS (None if silent), measured once and kept in its options."""
+    with _lock:
+        lk = _loud_locks.setdefault(pid, threading.Lock())
+    with lk:  # clip cards load together; measure once, the rest wait for it
+        p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+        if not p:
+            return None
+        opts = db.jload(p["options"], {})
+        if "loudness" in opts:
+            return opts["loudness"]
+        pieces = opts.get("footage")
+        if pieces:
+            files = [(w.get("proxy"), w["b"] - w["a"]) for w in pieces]
+        else:
+            files = [(p["proxy_path"], p["duration"])]
+        files = [(f, d) for f, d in files if f and os.path.exists(f)]
+        if not files:
+            return None
+        import math
+        vals = []
+        for f, d in files[:10]:
+            v = ingest.loudness(f, d, windows=max(1, 10 // len(files)))
+            if v is not None:
+                vals.append(v)
+        lufs = round(10 * math.log10(sum(10 ** (v / 10) for v in vals) / len(vals)), 1) if vals else None
+        opts = db.jload(db.q1("SELECT options FROM projects WHERE id=?", (pid,))["options"], {})
+        opts["loudness"] = lufs
+        db.update("projects", pid, options=json.dumps(opts))
+        return lufs
 
 
 def project_dir(pid):
@@ -72,7 +105,9 @@ def process(pid):
             ingest.make_proxy(src, proxy, duration=info["duration"],
                               progress_cb=lambda f: _set(pid, progress=0.15 + 0.8 * f))
             thumb = ingest.make_thumb(proxy, os.path.join(d, "thumb.jpg"), min(5, info["duration"] / 3))
-            _set(pid, "done", 1.0, status="done", proxy_path=proxy, thumb_path=thumb)
+            _set(pid, proxy_path=proxy, thumb_path=thumb)
+            loudness_of(pid)
+            _set(pid, "done", 1.0, status="done")
             return
         if not p["credits_used"]:  # a retry of an already-charged project isn't charged again
             if plans.credits_left() < plans.credits_for(span):
@@ -86,6 +121,7 @@ def process(pid):
                               progress_cb=lambda f: _set(pid, progress=0.15 + 0.1 * f))
         thumb = ingest.make_thumb(proxy, os.path.join(d, "thumb.jpg"), min(5, info["duration"] / 3))
         _set(pid, proxy_path=proxy, thumb_path=thumb, progress=0.25)
+        loudness_of(pid)
 
         _set(pid, "transcribe", 0.27)
         llm.warm_up()  # load the local AI model (if one is on) while transcription runs
@@ -479,13 +515,105 @@ def do_render_edit(edit_id, quality="1080p"):
         if os.path.isdir(wd):
             shutil.rmtree(wd, ignore_errors=True)
         out, _ = editor.render_edit(tl, src, asset, wd, quality,
-                                    lambda f: db.update("edits", edit_id, render_progress=round(f, 3)))
+                                    lambda f: db.update("edits", edit_id, render_progress=round(f, 3)),
+                                    words_for=transcript_words)
         db.update("edits", edit_id, render_status="done", render_path=out, render_progress=1.0)
         return out
     except Exception as ex:
         traceback.print_exc()
         db.update("edits", edit_id, render_status="failed", render_error=str(ex)[-1500:])
         raise
+
+
+_words_cache = {}
+
+
+def transcript_words(pid):
+    """A project's transcript words [{w, s, e}] in source seconds (cached; transcripts don't change)."""
+    if pid not in _words_cache:
+        tr = db.q1("SELECT words FROM transcripts WHERE project_id=?", (pid,))
+        _words_cache[pid] = [{"w": w["w"], "s": float(w["s"]), "e": float(w["e"])}
+                             for w in (db.jload(tr["words"], []) if tr else []) if w.get("w")]
+    return _words_cache[pid]
+
+
+def _proxy_file(p, k):
+    """(file, source time where it starts) of a project's preview piece k (k is 0 for a whole proxy)."""
+    pieces = db.jload(p["options"], {}).get("footage")
+    if pieces:
+        if not 0 <= k < len(pieces):
+            return None, 0.0
+        return pieces[k].get("proxy"), pieces[k]["a"]
+    return p["proxy_path"], 0.0
+
+
+def frame_jpg(pid, k, t):
+    """A small still of preview piece k at whole second t (source time), for the timeline filmstrip."""
+    p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+    if not p:
+        return None
+    f, a = _proxy_file(p, k)
+    if not f or not os.path.exists(f):
+        return None
+    d = os.path.join(db.DATA_DIR, "projects", str(pid), "frames")
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, f"{k}_{int(t)}.jpg")
+    if not os.path.exists(out):
+        import subprocess
+        tmp = out + ".tmp.jpg"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{max(0.0, t - a):.2f}", "-i", f, "-frames:v", "1",
+                        "-vf", "scale=-2:72", "-q:v", "6", tmp], capture_output=True, timeout=60)
+        if not os.path.exists(tmp):
+            return None
+        os.replace(tmp, out)
+    return out
+
+
+PEAKS_PER_SEC = 20
+_peak_jobs = set()
+
+
+def peaks_file(pid, k):
+    """Path of preview piece k's waveform (one byte per 1/20 s, 0..255), or None while it's being made."""
+    p = db.q1("SELECT * FROM projects WHERE id=?", (pid,))
+    if not p:
+        return None
+    f, _ = _proxy_file(p, k)
+    if not f or not os.path.exists(f):
+        return None
+    out = f + f".peaks{k}"
+    if os.path.exists(out):
+        return out
+    key = (pid, k)
+    with _lock:
+        if key in _peak_jobs:
+            return None
+        _peak_jobs.add(key)
+
+    def make():
+        import subprocess
+        import numpy as np
+        try:
+            r = subprocess.run(["ffmpeg", "-v", "error", "-i", f, "-map", "0:a:0", "-ac", "1", "-ar", "2000", "-f", "s16le",
+                                "-"], capture_output=True, timeout=3600)
+            x = np.abs(np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32))
+            per = 2000 // PEAKS_PER_SEC
+            n = len(x) // per
+            pk = x[:n * per].reshape(n, per).max(axis=1) if n else np.zeros(0, np.float32)
+            top = max(1.0, float(np.percentile(pk, 99.5)) if n else 1.0)
+            # loudness-ish curve so quiet talk still shows
+            v = np.sqrt(np.clip(pk / top, 0, 1)) * 255
+            tmp = out + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(v.astype(np.uint8).tobytes())
+            os.replace(tmp, out)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            with _lock:
+                _peak_jobs.discard(key)
+    threading.Thread(target=make, daemon=True).start()
+    return None
 
 
 def queue_edit_render(edit_id, quality="1080p"):

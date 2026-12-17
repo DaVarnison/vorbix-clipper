@@ -423,6 +423,7 @@ def _editor_payload(cid):
     purl, poff = worker.proxy_for(p, segs[0][0] if segs else start)
     return {
         "clip": _clip_out(c), "project": _project_out(p), "proxy": {"url": purl, "offset": poff},
+        "loudness": worker.loudness_of(p["id"]),
         "words": [dict(w, i=i) for i, w in enumerate(words[lo:hi], lo)], "i0": i0, "i1": i1,
         "segments": segs, "out_words": out_words, "out_duration": render.seg_duration(segs),
         "shots": shots, "manual_framing": manual, "brand": brand, "logo": f"/api/brand-kits/{brand['_id']}/logo" if logo else None,
@@ -905,7 +906,8 @@ def _library_project(pid):
              if pieces else [{"a": 0.0, "b": float(p["duration"]), "url": f"/api/projects/{pid}/proxy"}])
     return {"id": pid, "title": p["title"] or f"Video {pid}", "duration": p["duration"], "w": p["width"],
             "h": p["height"], "thumb": f"/api/projects/{pid}/thumb" if p["thumb_path"] else None,
-            "media": media, "trimmed": bool(pieces), "edit_only": bool(db.jload(p["options"], {}).get("edit_only"))}
+            "media": media, "trimmed": bool(pieces), "edit_only": bool(db.jload(p["options"], {}).get("edit_only")),
+            "loudness": worker.loudness_of(pid)}
 
 
 def _asset_len(aid):
@@ -1023,6 +1025,35 @@ def download_edit(eid):
     name = re.sub(r"[^\w\- ]", "", e["title"] or f"edit {eid}").strip()[:60] or f"edit {eid}"
     return send_file(e["render_path"], mimetype="video/mp4", as_attachment=request.args.get("dl") == "1",
                      download_name=f"{name}.mp4", conditional=True)
+
+
+@app.get("/api/projects/<int:pid>/frame")
+def project_frame(pid):
+    f = worker.frame_jpg(pid, request.args.get("w", 0, type=int), request.args.get("t", 0, type=float))
+    if not f:
+        abort(404)
+    return send_file(f, mimetype="image/jpeg", max_age=86400)
+
+
+@app.get("/api/projects/<int:pid>/peaks")
+def project_peaks(pid):
+    f = worker.peaks_file(pid, request.args.get("w", 0, type=int))
+    if not f:
+        return J({"pending": True}, 202)
+    return send_file(f, mimetype="application/octet-stream", max_age=86400)
+
+
+@app.get("/api/projects/<int:pid>/words")
+def project_words(pid):
+    s, e = request.args.get("s", 0, type=float), request.args.get("e", 1e9, type=float)
+    return J([w for w in worker.transcript_words(pid) if w["e"] > s and w["s"] < e])
+
+
+@app.post("/api/editor/captions")
+def editor_captions():
+    """Captions placed on a (possibly unsaved) timeline, so the preview shows exactly what the export burns in."""
+    tl = editor.clean((request.json or {}).get("timeline"), worker.edit_ranges, _asset_len)
+    return J(editor.caption_words(tl, worker.transcript_words))
 
 
 @app.get("/api/editor/library")

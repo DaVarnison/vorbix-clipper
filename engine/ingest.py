@@ -217,6 +217,29 @@ def run_ffmpeg(cmd, duration=None, progress_cb=None):
         raise IngestError(("".join(err))[-1500:])
 
 
+def loudness(path, duration, windows=10, length=20.0):
+    """Approximate integrated loudness (LUFS) of a video's audio from evenly spaced samples. None if silent/unknown."""
+    import math
+    if not duration or duration <= 0:
+        return None
+    n = 1 if duration <= length * 2 else windows
+    starts = [0.0] if n == 1 else [duration * (k + 0.5) / n - length / 2 for k in range(n)]
+    energies = []
+    for s in starts:
+        try:
+            r = subprocess.run(["ffmpeg", "-nostats", "-ss", f"{max(0.0, s):.2f}", "-t", f"{length}", "-i", path,
+                                "-map", "0:a:0", "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
+                               capture_output=True, text=True, timeout=120)
+        except Exception:
+            continue
+        m = re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)
+        if m and float(m[-1]) > -70:
+            energies.append(10 ** (float(m[-1]) / 10))
+    if not energies:
+        return None
+    return round(10 * math.log10(sum(energies) / len(energies)), 1)
+
+
 def make_proxy(src, dest, height=720, duration=None, progress_cb=None):
     """720p H.264 with a keyframe every second: fast, reliable seeking in the browser editor.
     On an NVIDIA GPU the whole chain (decode, scale, encode) runs on the GPU; otherwise on the CPU."""

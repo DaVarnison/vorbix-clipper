@@ -572,7 +572,7 @@ async function editor(id) {
         <div class="mb">${d.logo ? `<img src="${d.logo}" style="max-height:48px">` : '<span class="muted small">No logo in this template.</span>'} <a href="#/settings/brand/${d.brand._id}" class="small">Edit template</a></div>
         <label class="row mb"><input type="checkbox" id="hl" ${head ? "checked" : ""}> Auto headline (hook text on the first seconds)</label>
         <div class="field"><span>Headline text</span><input id="ht" value="${esc(E().headline_text || "")}" placeholder="${esc(d.clip.title)}"></div>
-        <label class="row mb"><input type="checkbox" id="ea" ${E().enhance_audio ? "checked" : ""}> Enhance audio (loudness normalise for social)</label>
+        <label class="row mb"><input type="checkbox" id="ea" ${E().enhance_audio !== false ? "checked" : ""}> Even out the volume (quiet videos get louder, to the level TikTok, YouTube and Instagram use)</label>
         <h3 class="mt">Camera (Auto Reframe)</h3><div class="small muted">${d.shots.map((s) => `${VX.fmt(s.t0 - (E().start ?? d.clip.start))}–${VX.fmt(s.t1 - (E().start ?? d.clip.start))} ${s.layout}`).join(" · ")}</div>`;
       $("#bk").onchange = (e) => save({ edits: { brand_kit_id: +e.target.value } }, true);
       $("#hl").onchange = (e) => save({ edits: { headline: e.target.checked } }, true);

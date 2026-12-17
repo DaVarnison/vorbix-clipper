@@ -389,7 +389,7 @@ def render_clip(src, src_w, src_h, words, clip, edits, brand, faces, workdir, qu
                   f"shadowx=2:shadowy=2[awm]")
         cur = "awm"
     fg.append(f"[{cur}]format=yuv420p[vout]")
-    afilter = "loudnorm=I=-14:TP=-1.5:LRA=11" if edits.get("enhance_audio") else "anull"
+    afilter = "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000" if edits.get("enhance_audio", True) else "anull"
     fg.append(f"[0:a]{afilter}[aout]")
     out = os.path.join(workdir, f"clip_{quality}.mp4")
     _run(["ffmpeg", "-y", "-v", "error"] + inputs + ["-filter_complex", ";".join(fg), "-map", "[vout]",
